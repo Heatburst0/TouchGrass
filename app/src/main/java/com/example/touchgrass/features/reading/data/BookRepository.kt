@@ -53,7 +53,9 @@ class BookRepository @Inject constructor(
             throw IllegalStateException("Not a readable PDF", e)
         }
 
-        val title = displayName(uri)?.removeSuffix(".pdf") ?: "Untitled book"
+        // Downloaded files are often named "The+48+Laws+Of+Power.pdf" / "my_book.pdf".
+        val title = displayName(uri)?.removeSuffix(".pdf")?.replace('+', ' ')?.replace('_', ' ')?.trim()
+            ?.ifBlank { null } ?: "Untitled book"
         val id = bookDao.insert(
             BookEntity(
                 title = title,

@@ -40,8 +40,9 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
     // coordinator serve the offline quiz than to hang for minutes.
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        // Per request: a stalled model must fail over to the next one in time.
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     /** Models that rejected the thinking setting (older generations); sent without it. */
@@ -110,15 +111,19 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
         // (e.g. gemini-2.0-flash now has a free-tier limit of 0). Walk the
         // list until one answers instead of hard-coding a single model.
         var lastFailure: QuizGenerationException? = null
-        for (model in MODELS) {
-            when (val outcome = requestWithRetry(model, payloadFor)) {
+        val order = modelOrder()
+        for ((index, model) in order.withIndex()) {
+            when (val outcome = requestWithRetry(model, payloadFor, isLast = index == order.lastIndex)) {
                 is Outcome.Success -> {
                     if (model != MODELS.first()) {
                         Timber.tag("Quiz").i("Quiz served by fallback model %s", model)
                     }
                     return parseQuestions(outcome.body, questionCount)
                 }
-                is Outcome.TryNextModel -> lastFailure = outcome.failure
+                is Outcome.TryNextModel -> {
+                    lastFailure = outcome.failure
+                    busyUntil[model] = System.currentTimeMillis() + BUSY_COOLDOWN_MS
+                }
                 is Outcome.Fatal -> throw outcome.failure
             }
         }
@@ -131,14 +136,24 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
         data class Fatal(val failure: QuizGenerationException) : Outcome
     }
 
+    /** Models that were busy or stalled recently go to the back of the line for a while. */
+    private val busyUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun modelOrder(): List<String> {
+        val now = System.currentTimeMillis()
+        return MODELS.sortedBy { if ((busyUntil[it] ?: 0L) > now) 1 else 0 } // stable: keeps preference
+    }
+
     /**
-     * Calls one model, retrying transient overloads (503/500) with exponential
-     * backoff. Quota/retired errors (429/404) fall through to the next model;
-     * bad-key errors (400/401/403) are fatal.
+     * Calls one model. An overload (503/500) or a stall moves on to the next model
+     * straight away — retrying a busy model is what made quizzes miss their deadline —
+     * and only the last model gets one short retry. Quota/retired errors (429/404) fall
+     * through to the next model; bad-key errors (400/401/403) are fatal.
      */
-    private suspend fun requestWithRetry(model: String, payloadFor: (Boolean) -> String): Outcome {
+    private suspend fun requestWithRetry(model: String, payloadFor: (Boolean) -> String, isLast: Boolean): Outcome {
         var overloadFailure: QuizGenerationException? = null
-        repeat(MAX_RETRIES) { attempt ->
+        val attempts = if (isLast) LAST_MODEL_ATTEMPTS else 1
+        repeat(attempts) { attempt ->
             val thinking = model !in noThinkingModels
             val payload = payloadFor(thinking)
             val request = Request.Builder()
@@ -157,7 +172,7 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
                         response.code == 503 || response.code == 500 -> {
                             Timber.tag("Quiz").w(
                                 "Model %s overloaded (HTTP %d), attempt %d/%d",
-                                model, response.code, attempt + 1, MAX_RETRIES
+                                model, response.code, attempt + 1, attempts
                             )
                             overloadFailure = QuizGenerationException(
                                 "The quiz service is busy right now. Please try again in a moment."
@@ -203,17 +218,20 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
                         )
                     }
                 }
+            } catch (e: java.io.InterruptedIOException) {
+                // This model stalled (timeout) — another model may well answer.
+                Timber.tag("Quiz").w("Model %s timed out", model)
+                return Outcome.TryNextModel(QuizGenerationException("The quiz service is slow right now.", e))
             } catch (e: IOException) {
-                // Network trouble won't fix itself in a second or two — fail fast so the
-                // coordinator can serve the offline quiz instead of retrying for minutes.
+                // No connection at all won't fix itself in a second or two — fail fast so
+                // the coordinator can serve the offline quiz instead of retrying.
                 Timber.tag("Quiz").w(e, "Network error on %s", model)
                 return Outcome.Fatal(
                     QuizGenerationException("No connection to the quiz service. Check your internet.", e)
                 )
             }
 
-            // Backoff before the next attempt (skip the wait after the last one)
-            if (attempt < MAX_RETRIES - 1) delay(BASE_BACKOFF_MS * (1L shl attempt))
+            if (attempt < attempts - 1) delay(LAST_MODEL_BACKOFF_MS)
         }
         // Exhausted retries on this model — let the caller try the next one
         return Outcome.TryNextModel(
@@ -347,7 +365,8 @@ class GeminiQuizGenerator @Inject constructor() : QuizGenerator {
         private const val MAX_DIMENSION_PX = 1536
         private const val JPEG_QUALITY = 80
         private const val MAX_TEXT_CHARS = 8000    // cap OCR text sent to the model
-        private const val MAX_RETRIES = 3          // per model, for 503/500 overloads
-        private const val BASE_BACKOFF_MS = 1500L  // 1.5s, 3s between retries
+        private const val LAST_MODEL_ATTEMPTS = 2       // only the last model retries an overload
+        private const val LAST_MODEL_BACKOFF_MS = 1000L
+        private const val BUSY_COOLDOWN_MS = 10 * 60_000L // a busy model waits its turn for 10 min
     }
 }

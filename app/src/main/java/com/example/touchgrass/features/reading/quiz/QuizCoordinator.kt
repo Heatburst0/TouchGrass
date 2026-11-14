@@ -70,7 +70,8 @@ class QuizCoordinator @Inject constructor(
         // Below this, OCR probably failed (blur/glare/angle) — use the vision path.
         const val MIN_TEXT_CHARS = 150
 
-        // A healthy AI answer takes a few seconds; past this, don't keep the reader waiting.
-        const val AI_DEADLINE_MS = 12_000L
+        // A healthy AI answer takes a few seconds; this leaves room for one model to stall
+        // (12 s per request) and the next to answer before falling back to the offline quiz.
+        const val AI_DEADLINE_MS = 25_000L
     }
 }

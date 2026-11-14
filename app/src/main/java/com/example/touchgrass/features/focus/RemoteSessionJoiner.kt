@@ -121,6 +121,24 @@ class RemoteSessionJoiner @Inject constructor(
         }
     }
 
+    @Volatile private var lastAppNudgeAt = 0L
+
+    /**
+     * A blockable app was just opened on the phone. Android throttles a background app's
+     * network, so the realtime socket may be asleep exactly when it matters — re-check the
+     * live session now (rate-limited) so a laptop session blocks this app straight away.
+     */
+    fun onAppOpened(packageName: String) {
+        if (!auth.isConfigured) return
+        scope.launch {
+            val blockable = settings.focusBlockedPackages.first().ifEmpty { ScreenTimeNudger.WATCHED_PACKAGES }
+            val now = System.currentTimeMillis()
+            if (packageName !in blockable || now - lastAppNudgeAt < APP_NUDGE_COOLDOWN_MS) return@launch
+            lastAppNudgeAt = now
+            check()
+        }
+    }
+
     private suspend fun check() = lock.withLock {
         runCatching {
             val row = supabase.from("active_sessions").select().decodeList<RemoteLive>().firstOrNull()
@@ -178,6 +196,10 @@ class RemoteSessionJoiner @Inject constructor(
                 changes.collect { check() }
             }.onFailure { Timber.tag("Focus").w(it, "live session realtime failed") }
         }
+    }
+
+    private companion object {
+        const val APP_NUDGE_COOLDOWN_MS = 15_000L
     }
 
     private fun RemoteLive.toDomain(): LiveSession {

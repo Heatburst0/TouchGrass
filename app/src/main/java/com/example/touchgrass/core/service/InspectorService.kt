@@ -1,5 +1,6 @@
 package com.example.touchgrass.core.service
 
+import com.example.touchgrass.features.focus.RemoteSessionJoiner
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
@@ -49,6 +50,9 @@ class InspectorService : AccessibilityService() {
 
     @Inject
     lateinit var offTracker: AccessibilityOffTracker
+
+    @Inject
+    lateinit var remoteSessionJoiner: RemoteSessionJoiner
 
     private var lastAnalysisTime = 0L
     private var lastGoalLockAt = 0L
@@ -106,6 +110,11 @@ class InspectorService : AccessibilityService() {
 
         // 2. PACKAGE CHECK
         val packageName = event.packageName?.toString() ?: return
+
+        // Opening an app is when a laptop-started session matters: make sure we've joined it.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            remoteSessionJoiner.onAppOpened(packageName)
+        }
 
         // Focus session: bounce blocked apps during a focus block (any package).
         if (focusSessionManager.shouldBlock(packageName)) {

@@ -70,6 +70,42 @@ object WeeklyLock {
         nowMs >= unlockReadyAt(request)
 
     /** Keeps locked fields unless the proposal tightens them or their unlock is ready. */
+    /**
+     * The week's ceiling: the plan as it stood when this lock window began (or at commit).
+     * Loosening is judged against it — not against the latest edit — so a setting can move
+     * freely between the committed value and anything stricter all week. [ceilingWeekEndMs]
+     * identifies the window the stored [ceiling] belongs to; a new window starts fresh.
+     */
+    fun ceilingFor(
+        ceiling: WeeklyPlan?,
+        ceilingWeekEndMs: Long?,
+        current: WeeklyPlan,
+        window: LockWindow
+    ): WeeklyPlan {
+        val weekEnd = window.lockedUntil?.toEpochMilli()
+        return when {
+            ceiling == null -> current
+            weekEnd == null -> ceiling // clock untrusted: keep what we have
+            ceilingWeekEndMs == weekEnd -> ceiling
+            else -> current
+        }
+    }
+
+    /** A paid unlock used on [fields] raises the ceiling for those fields to what was [saved]. */
+    fun widen(ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>): WeeklyPlan {
+        var c = ceiling
+        if (PlanField.FORCE_READ_ENABLED in fields) c = c.copy(forceReadEnabled = saved.forceReadEnabled)
+        if (PlanField.FORCE_READ_INTERVAL in fields) c = c.copy(forceReadEveryMin = saved.forceReadEveryMin)
+        if (PlanField.SHORTS_LIMIT in fields) c = c.copy(shortsDailyLimit = saved.shortsDailyLimit)
+        if (PlanField.BLOCKED_APPS in fields) c = c.copy(blockedPackages = saved.blockedPackages)
+        if (PlanField.WEEKLY_PAGES in fields) c = c.copy(weeklyReadingPages = saved.weeklyReadingPages)
+        if (PlanField.ACCESSIBILITY_PENALTY in fields) {
+            c = c.copy(accessibilityPenaltyEnabled = saved.accessibilityPenaltyEnabled)
+        }
+        if (PlanField.FOCUS_QUOTAS in fields) c = c.copy(focusQuotaMinutes = saved.focusQuotaMinutes)
+        return c
+    }
+
     fun applyChange(
         locked: WeeklyPlan,
         proposed: WeeklyPlan,

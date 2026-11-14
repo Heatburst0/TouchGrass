@@ -18,6 +18,54 @@ class WeeklyLockTest {
         focusQuotaMinutes = mapOf("reader" to 60, "study" to 30)
     )
 
+    // --- weekly ceiling: free movement between the committed value and stricter ---
+
+    @Test
+    fun `within the week a tightened value can be loosened back up to the ceiling`() {
+        val ceiling = plan // committed: 20 shorts
+        val tightened = WeeklyLock.applyChange(ceiling, plan.copy(shortsDailyLimit = 10), lockedWindow, emptySet())
+        assertEquals(10, tightened.shortsDailyLimit)
+        // Judged against the ceiling (not the tightened value): back to 15, then 20, is allowed.
+        val back = plan.copy(shortsDailyLimit = 20)
+        assertEquals(emptySet<PlanField>(), WeeklyLock.looseningFields(ceiling, back))
+        assertEquals(20, WeeklyLock.applyChange(ceiling, back, lockedWindow, emptySet()).shortsDailyLimit)
+        // …but never past it.
+        val past = plan.copy(shortsDailyLimit = 25)
+        assertEquals(setOf(PlanField.SHORTS_LIMIT), WeeklyLock.looseningFields(ceiling, past))
+        assertEquals(20, WeeklyLock.applyChange(ceiling, past, lockedWindow, emptySet()).shortsDailyLimit)
+    }
+
+    @Test
+    fun `an added blocked app can be removed again but committed ones cannot`() {
+        val withExtra = plan.copy(blockedPackages = plan.blockedPackages + "games")
+        val removedExtra = WeeklyLock.applyChange(plan, plan, lockedWindow, emptySet())
+        assertEquals(plan.blockedPackages, removedExtra.blockedPackages)
+        val removedCommitted = withExtra.copy(blockedPackages = setOf("games"))
+        assertEquals(setOf(PlanField.BLOCKED_APPS), WeeklyLock.looseningFields(plan, removedCommitted))
+    }
+
+    @Test
+    fun `the ceiling is kept within its week and reset in a new one`() {
+        val weekEnd = lockedWindow.lockedUntil!!.toEpochMilli()
+        val stored = plan.copy(shortsDailyLimit = 20)
+        val current = plan.copy(shortsDailyLimit = 10)
+        assertEquals(stored, WeeklyLock.ceilingFor(stored, weekEnd, current, lockedWindow))
+        val nextWeek = LockWindow(true, Instant.parse("2026-11-07T00:00:00Z"), null)
+        assertEquals(current, WeeklyLock.ceilingFor(stored, weekEnd, current, nextWeek))
+        assertEquals(current, WeeklyLock.ceilingFor(null, null, current, lockedWindow))
+        // Untrusted clock (no window end): never drop the stored ceiling.
+        val untrusted = LockWindow(true, null, null)
+        assertEquals(stored, WeeklyLock.ceilingFor(stored, weekEnd, current, untrusted))
+    }
+
+    @Test
+    fun `a used paid unlock raises the ceiling only for its field`() {
+        val saved = plan.copy(shortsDailyLimit = 40, weeklyReadingPages = 0)
+        val widened = WeeklyLock.widen(plan, saved, setOf(PlanField.SHORTS_LIMIT))
+        assertEquals(40, widened.shortsDailyLimit)
+        assertEquals(plan.weeklyReadingPages, widened.weeklyReadingPages)
+    }
+
     @Test
     fun `equal and stricter commitments have no loosening fields`() {
         assertEquals(emptySet<PlanField>(), WeeklyLock.looseningFields(plan, plan))

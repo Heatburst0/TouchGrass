@@ -46,6 +46,50 @@ fn broadcast_config(cfg: &SessionConfig) -> serde_json::Value {
     config
 }
 
+const BROWSERS: [&str; 8] = [
+    "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "safari",
+];
+/// Labels that don't identify a site ("m.youtube.com", "bbc.co.uk").
+const GENERIC_LABELS: [&str; 8] = ["www", "m", "com", "co", "org", "net", "app", "web"];
+
+fn is_browser(app: &str) -> bool {
+    BROWSERS.iter().any(|b| app.contains(b))
+}
+
+/// "youtube.com" / "https://m.youtube.com/feed" → "youtube": the word a browser shows in
+/// the tab title. Very short names are skipped (too likely to match unrelated titles).
+fn site_keywords(sites: &[String]) -> Vec<String> {
+    let mut words: Vec<String> = sites
+        .iter()
+        .filter_map(|site| {
+            let host = site.trim().to_lowercase();
+            let host = host.split("://").last()?.split('/').next()?.to_string();
+            let labels: Vec<&str> = host.split('.').collect();
+            let name_labels = &labels[..labels.len().saturating_sub(1)];
+            name_labels
+                .iter()
+                .filter(|l| !GENERIC_LABELS.contains(l))
+                .max_by_key(|l| l.len())
+                .filter(|l| l.len() >= 4)
+                .map(|l| l.to_string())
+        })
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// The blocked site shown in a browser window title, matched as a whole word
+/// ("(645) YouTube - Google Chrome" → "youtube"; "youtubers notes" doesn't match).
+fn blocked_site_in_title(title: &str, keywords: &[String]) -> Option<String> {
+    let title = title.to_lowercase();
+    let words: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).collect();
+    keywords
+        .iter()
+        .find(|k| words.contains(&k.as_str()))
+        .cloned()
+}
+
 /// The other device (same start time) can finish a few seconds before us and clear
 /// the shared row; a stop that close to the end is a completed session, not an early one.
 fn finished_with_other_device(remaining_secs: i64) -> bool {
@@ -174,6 +218,9 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     hosts::clear(); // remove any stale block first
     let _session_guard = SessionGuard; // clears the block + HUD on any exit (incl. panic)
     let sites_blocked = cfg.block_sites && !cfg.blocked_sites.is_empty();
+    // The hosts block doesn't reach a tab that's already open (live connections, the
+    // browser's own DNS cache), so also act on the browser window's title.
+    let site_words = site_keywords(&cfg.blocked_sites);
     if sites_blocked {
         if let Err(e) = hosts::apply(&cfg.blocked_sites) {
             eprintln!("site block: {e}");
@@ -247,10 +294,13 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
             }
             elapsed += SAMPLE_SECS;
             let active = tracker.sample_active();
+            let engaged = tracker.engaged();
             let window = tracker.active_window_info();
             let display_name = window.display_name();
             let (app, pid) = (window.app, window.pid);
-            if active {
+            // Quota time counts the app being open (idle cutoff); session scoring below
+            // still uses real input activity.
+            if engaged {
                 let project = project::parse_project(&app, &window.title);
                 usage::record(&app, project.as_deref(), SAMPLE_SECS);
             }
@@ -261,14 +311,23 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
             if !app.is_empty() && seen.insert(app.clone()) {
                 let _ = sb.upsert_device_app(device_id, &app, &display_name);
             }
+            let blocked_site = if sites_blocked && is_browser(&app) {
+                blocked_site_in_title(&window.title, &site_words)
+            } else {
+                None
+            };
             if quit.iter().any(|a| app.contains(a)) {
                 enforce::force_quit(pid);
                 block_notice(&mut last_block_notice, &app, "Force-quit");
             } else if blocked.iter().any(|a| app.contains(a)) {
                 enforce::minimize_foreground();
                 block_notice(&mut last_block_notice, &app, "Minimized");
+            } else if let Some(site) = &blocked_site {
+                enforce::minimize_foreground();
+                block_notice(&mut last_block_notice, site, "Minimized");
             }
-            let on_task = allowed.iter().any(|a| app.contains(a));
+            // A blocked site is off-task even inside an allowed browser.
+            let on_task = blocked_site.is_none() && allowed.iter().any(|a| app.contains(a));
             if active {
                 win_active += SAMPLE_SECS;
             } else {
@@ -311,9 +370,9 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
                     ran_full_time = finished_with_other_device(remaining);
                     break 'session;
                 }
-                let active = tracker.sample_active();
+                tracker.sample_active();
                 let window = tracker.active_window_info();
-                if active {
+                if tracker.engaged() {
                     let project = project::parse_project(&window.app, &window.title);
                     usage::record(&window.app, project.as_deref(), SAMPLE_SECS);
                 }
@@ -420,6 +479,35 @@ mod tests {
         assert_eq!(session_outcome(true, 0, 0), "COMPLETED");
         assert_eq!(session_outcome(true, 0, -1), "COMPLETED");
         assert_eq!(session_outcome(false, 0, 0), "ENDED_EARLY");
+    }
+
+    #[test]
+    fn blocked_sites_are_recognised_in_browser_titles_only_as_whole_words() {
+        let words = site_keywords(&[
+            "youtube.com".into(),
+            "https://m.youtube.com/feed".into(),
+            "www.instagram.com".into(),
+            "x.com".into(), // too short to match safely
+            "bbc.co.uk".into(),
+        ]);
+        assert_eq!(words, vec!["instagram", "youtube"]);
+        assert_eq!(
+            blocked_site_in_title("(645) YouTube - Google Chrome", &words).as_deref(),
+            Some("youtube")
+        );
+        assert_eq!(
+            blocked_site_in_title("Instagram • Brave", &words).as_deref(),
+            Some("instagram")
+        );
+        assert_eq!(
+            blocked_site_in_title("youtubers notes - Google Docs", &words),
+            None
+        );
+        assert!(
+            is_browser("google chrome")
+                && is_browser("microsoft edge")
+                && !is_browser("visual studio code")
+        );
     }
 
     #[test]

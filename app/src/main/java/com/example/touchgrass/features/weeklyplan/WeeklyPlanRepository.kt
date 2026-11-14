@@ -58,7 +58,9 @@ data class WeeklyPlanState(
     val window: LockWindow,
     val pendingUnlocks: Map<PlanField, Long>, // field -> when the paid unlock becomes ready
     val readyUnlocks: Set<PlanField>,
-    val asOfMs: Long // trusted "now" these values were computed at (for countdowns)
+    val asOfMs: Long, // trusted "now" these values were computed at (for countdowns)
+    /** This week's bound: while locked, settings move freely between it and stricter. */
+    val ceiling: WeeklyPlan = plan
 ) {
     /** The lock is only real once the user has committed a plan. */
     val locked: Boolean get() = committed && window.locked
@@ -144,10 +146,23 @@ class WeeklyPlanRepository @Inject constructor(
         val proposed = transform(current)
         val st = stateOf(snapshot)
         val window = if (snapshot.committed) st.window else LockWindow(locked = false, lockedUntil = null, nextLockAt = null)
-        val loosening = if (window.locked) WeeklyLock.looseningFields(current, proposed) else emptySet()
-        val saved = WeeklyLock.applyChange(current, proposed, window, st.readyUnlocks)
+        // Judged against the week's ceiling, not the last edit: tightening is reversible
+        // back up to what was committed, never past it.
+        val ceiling = st.ceiling
+        val loosening = if (window.locked) WeeklyLock.looseningFields(ceiling, proposed) else emptySet()
+        val saved = WeeklyLock.applyChange(ceiling, proposed, window, st.readyUnlocks)
         val usedUnlocks = loosening intersect st.readyUnlocks
-        snapshot = snapshot.copy(plan = saved, unlocks = snapshot.unlocks.filterNot { it.field in usedUnlocks })
+        // Pin the ceiling to this window here too: if the first event of a new week is an
+        // edit, the next state must not mistake the edited plan for the ceiling.
+        val pinned = if (window.locked) {
+            if (usedUnlocks.isEmpty()) ceiling else WeeklyLock.widen(ceiling, saved, usedUnlocks)
+        } else null
+        snapshot = snapshot.copy(
+            plan = saved,
+            unlocks = snapshot.unlocks.filterNot { it.field in usedUnlocks },
+            ceiling = pinned,
+            ceilingWeekEndMs = if (pinned == null) null else window.lockedUntil?.toEpochMilli() ?: snapshot.ceilingWeekEndMs
+        )
         persistAndApply()
         PlanUpdate(saved, refused = loosening - st.readyUnlocks)
     }
@@ -204,6 +219,14 @@ class WeeklyPlanRepository @Inject constructor(
         if (!st.locked && snapshot.zoneId != ZoneId.systemDefault().id) {
             snapshot = snapshot.copy(zoneId = ZoneId.systemDefault().id)
         }
+        // Pin the week's ceiling when a lock window starts (or at commit); drop it when unlocked.
+        val weekEnd = st.window.lockedUntil?.toEpochMilli()
+        snapshot = when {
+            !st.locked -> snapshot.copy(ceiling = null, ceilingWeekEndMs = null)
+            weekEnd != null && snapshot.ceilingWeekEndMs != weekEnd ->
+                snapshot.copy(ceiling = st.ceiling, ceilingWeekEndMs = weekEnd)
+            else -> snapshot
+        }
         if (snapshot != before) saveCache(snapshot)
         _state.value = stateOf(snapshot)
     }
@@ -232,7 +255,8 @@ class WeeklyPlanRepository @Inject constructor(
         if (s.committed && !window.locked && !clockTrusted(s)) {
             window = LockWindow(locked = true, lockedUntil = null, nextLockAt = null)
         }
-        val base = WeeklyPlanState(s.committed, s.plan, window, emptyMap(), emptySet(), now)
+        val ceiling = WeeklyLock.ceilingFor(s.ceiling, s.ceilingWeekEndMs, s.plan, window)
+        val base = WeeklyPlanState(s.committed, s.plan, window, emptyMap(), emptySet(), now, ceiling)
         val live = s.unlocks.filter { unlockLive(it, base) }
         return base.copy(
             pendingUnlocks = live.associate { it.field to WeeklyLock.unlockReadyAt(it) },
@@ -422,7 +446,9 @@ class WeeklyPlanRepository @Inject constructor(
         val anchor: Anchor?,
         val pendingPush: Boolean = false,
         val zoneId: String? = null,  // commitment timezone (changes only take effect when unlocked)
-        val ownerId: String? = null  // account the cached plan belongs to
+        val ownerId: String? = null, // account the cached plan belongs to
+        val ceiling: WeeklyPlan? = null,       // this lock window's bound (see WeeklyLock.ceilingFor)
+        val ceilingWeekEndMs: Long? = null     // which window it belongs to
     )
 
     @Serializable
@@ -450,7 +476,9 @@ class WeeklyPlanRepository @Inject constructor(
         val anchor: AnchorDto? = null,
         val pendingPush: Boolean = false,
         val zoneId: String? = null,
-        val ownerId: String? = null
+        val ownerId: String? = null,
+        val ceiling: PlanDto? = null,
+        val ceilingWeekEndMs: Long? = null
     )
 
     /** weekly_plans row (user_id + updated_at are filled by the database). */
@@ -479,14 +507,14 @@ class WeeklyPlanRepository @Inject constructor(
     private fun Snapshot.toCache() = CacheDto(
         committed, plan.toDto(), unlocks.map { it.toDto() },
         anchor?.let { AnchorDto(it.serverMs, it.elapsedMs, it.boot) },
-        pendingPush, zoneId, ownerId
+        pendingPush, zoneId, ownerId, ceiling?.toDto(), ceilingWeekEndMs
     )
 
     private fun CacheDto.toDomain() = Snapshot(
         committed, plan.toDomain(),
         unlocks.mapNotNull { runCatching { it.toDomain() }.getOrNull() },
         anchor?.let { Anchor(it.serverMs, it.elapsedMs, it.boot) },
-        pendingPush, zoneId, ownerId
+        pendingPush, zoneId, ownerId, ceiling?.toDomain(), ceilingWeekEndMs
     )
 
     companion object {

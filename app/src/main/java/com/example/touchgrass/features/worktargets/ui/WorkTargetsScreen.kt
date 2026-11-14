@@ -1,5 +1,6 @@
 package com.example.touchgrass.features.worktargets.ui
 
+import com.example.touchgrass.core.discipline.PlanField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -112,7 +113,9 @@ fun WorkTargetsScreen(onBack: () -> Unit = {}, viewModel: WorkTargetsViewModel =
         WorkTargetEditor(
             initial = row,
             source = source,
-            quotaLocked = plan.locked,
+            quotaFloor = if (plan.locked && PlanField.FOCUS_QUOTAS !in plan.readyUnlocks) {
+                plan.ceiling.focusQuotaMinutes[row.target.id] ?: 0
+            } else 0,
             onDismiss = { editing = null },
             onSave = { target, quota -> viewModel.save(target, quota); editing = null },
             onDelete = if (row.target.id.isBlank()) null else ({ viewModel.delete(row.target); editing = null })

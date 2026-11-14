@@ -32,12 +32,22 @@ internal fun formatLockTime(instant: Instant): String = DAY_TIME.format(instant.
 enum class LockDirection(val word: String) { DOWN("down"), UP("up") }
 
 /**
- * "🔒 Weekly plan: can only go down until Sat" — the inline reason a slider stops at a
- * bound. Null when [field] can be loosened right now (unlocked, or a paid unlock is ready).
+ * "🔒 Weekly plan: max 19 until Sat" — the inline reason a slider stops at a bound (the
+ * week's ceiling, given as [bound]). Null when [field] can be loosened right now
+ * (unlocked, or a paid unlock is ready).
  */
-fun weeklyLockHint(state: WeeklyPlanState, field: PlanField, canOnlyGo: LockDirection): String? {
+fun weeklyLockHint(
+    state: WeeklyPlanState,
+    field: PlanField,
+    canOnlyGo: LockDirection,
+    bound: String? = null
+): String? {
     if (!state.locked || field in state.readyUnlocks) return null
     val until = state.window.lockedUntil?.let { DAY.format(it.atZone(ZoneId.systemDefault())) } ?: "the weekend"
+    if (bound != null) {
+        val kind = if (canOnlyGo == LockDirection.DOWN) "max" else "min"
+        return "🔒 Weekly plan: $kind $bound until $until"
+    }
     return "🔒 Weekly plan: can only go ${canOnlyGo.word} until $until"
 }
 

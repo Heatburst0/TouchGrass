@@ -32,7 +32,8 @@ object WorkTargetSuggestions {
     private val HIDDEN_EXACT = setOf(
         "explorer", "searchapp", "searchui", "lockapp", "dllhost", "rundll32", "consent",
         "systemsettings", "settings", "taskmgr", "task manager", "msiexec", "openwith",
-        "werfault", "program manager", "credentialuibroker", "unknown"
+        "werfault", "program manager", "credentialuibroker", "unknown",
+        "microsoft management console", "mmc", "applicationframehost", "runtimebroker"
     )
     private val HIDDEN_PARTS = listOf(
         "setup", "uninstall", "installer", "updater", "problem reporting", "crash", "touchgrass"
@@ -49,7 +50,10 @@ object WorkTargetSuggestions {
         "clion" to "CLion", "goland" to "GoLand", "rider" to "Rider", "rider64" to "Rider",
         "rustrover" to "RustRover", "phpstorm" to "PhpStorm", "datagrip" to "DataGrip",
         "devenv" to "Visual Studio", "msedge" to "Edge", "chrome" to "Chrome", "firefox" to "Firefox",
-        "windowsterminal" to "Windows Terminal"
+        "windowsterminal" to "Windows Terminal",
+        "whatsapp.root" to "WhatsApp", "whatsapp" to "WhatsApp",
+        "winstore.app" to "Microsoft Store", "microsoft.media.player" to "Media Player",
+        "brave browser" to "Brave", "google chrome" to "Chrome", "microsoft edge" to "Edge"
     )
     private val IDE_EXACT = setOf(
         "code", "idea", "idea64", "studio64", "rider64", "pycharm64", "webstorm64", "devenv",
@@ -67,7 +71,7 @@ object WorkTargetSuggestions {
         return n.isBlank() ||
             n in HIDDEN_EXACT ||
             HIDDEN_PARTS.any { it in n } ||
-            (' ' !in n && n.endsWith("host")) || // searchhost, shellhost, dllhost, textinputhost…
+            n.endsWith("host") || // searchhost, shellhost, "file picker ui host", "credential manager ui host"…
             (n.startsWith("windows ") && n !in ALLOWED_WINDOWS_APPS)
     }
 
@@ -79,9 +83,11 @@ object WorkTargetSuggestions {
     /** Friendly name; keeps the agent's display name when it has real casing, else title-cases. */
     fun label(appName: String, displayName: String? = null): String {
         KNOWN_LABELS[key(appName)]?.let { return it }
-        val shown = displayName?.trim().orEmpty().removeSuffix(".exe")
+        // "qbittorrent - a bittorrent client" → "qbittorrent": drop a trailing description.
+        val shown = displayName?.trim().orEmpty().removeSuffix(".exe").substringBefore(" - ").trim()
         if (shown.isNotEmpty() && shown != shown.lowercase()) return shown
-        return key(appName).split(' ').joinToString(" ") { w -> w.replaceFirstChar { it.uppercaseChar() } }
+        return key(appName).substringBefore(" - ").trim()
+            .split(' ').joinToString(" ") { w -> w.replaceFirstChar { it.uppercaseChar() } }
     }
 
     /**

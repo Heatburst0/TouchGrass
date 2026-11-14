@@ -60,7 +60,8 @@ private const val FOCUS_STEP_MIN = 5
 fun WorkTargetEditor(
     initial: TargetRow,
     source: PickerSource,
-    quotaLocked: Boolean,
+    /** This week's committed quota for the target while the plan is locked (0 = free). */
+    quotaFloor: Int,
     onDismiss: () -> Unit,
     onSave: (WorkTarget, Int) -> Unit,
     onDelete: (() -> Unit)?
@@ -81,7 +82,7 @@ fun WorkTargetEditor(
     var blockSites by remember { mutableStateOf(start.blockSites) }
     var blockPhone by remember { mutableStateOf(start.blockPhone) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val quotaHeld = quotaLocked && initial.quotaMin > 0
+    val quotaHeld = quotaFloor > 0
     // …and while a quota is locked, what it measures (app + project) is locked too.
     val criteriaLocked = quotaHeld && start.id.isNotBlank()
     val noLaptopData = source.apps.isEmpty() && source.projects.isEmpty() && source.usage.isEmpty()
@@ -143,7 +144,7 @@ fun WorkTargetEditor(
                 caption = { "Minimum time on this each week" },
                 onValueChange = { quota = it },
                 // While locked, the quota can't go below what's committed (the plan would refuse it).
-                lockedMin = if (quotaHeld) initial.quotaMin else null,
+                lockedMin = if (quotaHeld) quotaFloor else null,
                 lockReason = "🔒 Weekly plan: can only go up until the weekend"
             )
 

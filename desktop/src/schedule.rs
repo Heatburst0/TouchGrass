@@ -126,7 +126,10 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         }
         // Early invalidations can poll, but never create extra usage samples.
         let sample = if sample_due(&mut last_sample, Instant::now()) {
-            let active = tracker.sample_active();
+            tracker.sample_active();
+            // Quota time and auto-focus count the app being open in front of you,
+            // with an idle cutoff — not only seconds with keystrokes.
+            let active = tracker.engaged();
             let window = tracker.active_window_info();
             let project = project::parse_project(&window.app, &window.title);
             if active {

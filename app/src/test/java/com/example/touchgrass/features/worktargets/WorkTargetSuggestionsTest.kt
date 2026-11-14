@@ -29,6 +29,29 @@ class WorkTargetSuggestionsTest {
             .forEach { assertFalse(it, WorkTargetSuggestions.isHiddenApp(it)) }
     }
 
+    /** The real app list a user's laptop reported (Nov 2026) — none of this junk may show. */
+    @Test
+    fun `real-world laptop junk stays hidden while real apps stay listed`() {
+        listOf(
+            "claude setup", "credential manager ui host", "directx setup", "file picker ui host",
+            "LockApp.exe", "microsoft management console", "SearchHost", "Settings",
+            "setup/uninstall", "ShellHost", "Task Manager", "touchgrass-agent", "windows font viewer",
+            "windows powershell", "windows problem reporting", "windows shell experience host",
+            "windows terminal host"
+        ).forEach { assertTrue("$it should be hidden", WorkTargetSuggestions.isHiddenApp(it)) }
+        listOf(
+            "Android Studio", "Brave Browser", "Docker Desktop", "Google Chrome", "Microsoft Excel",
+            "notepad", "Slack", "steam", "Visual Studio Code", "WhatsApp.Root", "Windows Terminal"
+        ).forEach { assertFalse("$it should be listed", WorkTargetSuggestions.isHiddenApp(it)) }
+    }
+
+    @Test
+    fun `odd process names get the names people know`() {
+        assertEquals("WhatsApp", WorkTargetSuggestions.label("whatsapp.root"))
+        assertEquals("Microsoft Store", WorkTargetSuggestions.label("winstore.app"))
+        assertEquals("Qbittorrent", WorkTargetSuggestions.label("qbittorrent - a bittorrent client"))
+    }
+
     @Test
     fun `apps get readable names`() {
         assertEquals("VS Code", WorkTargetSuggestions.label(vscode))

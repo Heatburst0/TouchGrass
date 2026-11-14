@@ -81,7 +81,7 @@ class WorkTargetsViewModel @Inject constructor(
             // busier app or "any project" would quietly make the commitment easier.
             val original = repo.targets.value.firstOrNull { it.id == target.id }
             val lockedQuota = weeklyPlan.currentState().locked &&
-                (weeklyPlan.plan.focusQuotaMinutes[target.id] ?: 0) > 0
+                (weeklyPlan.currentState().ceiling.focusQuotaMinutes[target.id] ?: 0) > 0
             if (original != null && lockedQuota &&
                 (original.appName != target.appName || original.project != target.project)
             ) {

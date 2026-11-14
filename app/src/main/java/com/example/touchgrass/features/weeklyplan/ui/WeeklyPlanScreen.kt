@@ -75,7 +75,7 @@ import javax.inject.Inject
 
 private const val SHORTS_MIN = 1
 private const val SHORTS_MAX = 50
-private const val PAGES_STEP = 5
+private const val PAGES_STEP = 1 // any page count, like the Shorts limit
 private const val PAGES_MAX = 500
 private const val REFRESH_MS = 30_000L
 private const val HOUR_MS = 3_600_000L
@@ -151,6 +151,9 @@ fun WeeklyPlanScreen(
     LockMessageToast(message) { viewModel.message.value = null }
 
     val plan = state.plan
+    // While locked, bounds come from the week's ceiling (what was committed): anything
+    // between it and stricter is free; only going past it needs the weekend or an unlock.
+    val ceiling = state.ceiling
     val canLoosen = { field: PlanField -> !state.locked || field in state.readyUnlocks }
     val lockStatus: @Composable (PlanField) -> Unit = { field ->
         FieldLockStatus(state, field, onRequest = { unlockField = field })
@@ -178,7 +181,7 @@ fun WeeklyPlanScreen(
             SwitchRow(
                 label = "Force-read mode",
                 checked = plan.forceReadEnabled,
-                enabled = !plan.forceReadEnabled || canLoosen(PlanField.FORCE_READ_ENABLED),
+                enabled = !plan.forceReadEnabled || !ceiling.forceReadEnabled || canLoosen(PlanField.FORCE_READ_ENABLED),
                 onChange = { on -> viewModel.edit(PlanField.FORCE_READ_ENABLED) { it.copy(forceReadEnabled = on) } }
             )
             Spacer(Modifier.height(10.dp))
@@ -196,7 +199,7 @@ fun WeeklyPlanScreen(
                     ChoiceChip(
                         label = label,
                         selected = plan.forceReadEveryMin == minutes,
-                        enabled = minutes <= plan.forceReadEveryMin || canLoosen(PlanField.FORCE_READ_INTERVAL),
+                        enabled = minutes <= ceiling.forceReadEveryMin || !ceiling.forceReadEnabled || canLoosen(PlanField.FORCE_READ_INTERVAL),
                         onClick = { viewModel.edit(PlanField.FORCE_READ_INTERVAL) { it.copy(forceReadEveryMin = minutes) } }
                     )
                 }
@@ -209,8 +212,8 @@ fun WeeklyPlanScreen(
                 value = plan.shortsDailyLimit,
                 range = SHORTS_MIN..SHORTS_MAX,
                 onValueChange = { v -> viewModel.edit(PlanField.SHORTS_LIMIT) { it.copy(shortsDailyLimit = v) } },
-                lockedMax = if (canLoosen(PlanField.SHORTS_LIMIT)) null else plan.shortsDailyLimit,
-                lockReason = weeklyLockHint(state, PlanField.SHORTS_LIMIT, LockDirection.DOWN)
+                lockedMax = if (canLoosen(PlanField.SHORTS_LIMIT)) null else ceiling.shortsDailyLimit,
+                lockReason = weeklyLockHint(state, PlanField.SHORTS_LIMIT, LockDirection.DOWN, "${ceiling.shortsDailyLimit}")
             )
         }
 
@@ -218,7 +221,7 @@ fun WeeklyPlanScreen(
             BlockedApps(
                 packages = plan.blockedPackages,
                 labelOf = viewModel::label,
-                removable = canLoosen(PlanField.BLOCKED_APPS),
+                isRemovable = { pkg -> pkg !in ceiling.blockedPackages || canLoosen(PlanField.BLOCKED_APPS) },
                 onRemove = { pkg -> viewModel.edit(PlanField.BLOCKED_APPS) { it.copy(blockedPackages = it.blockedPackages - pkg) } },
                 onAdd = { pickerOpen = true }
             )
@@ -232,8 +235,8 @@ fun WeeklyPlanScreen(
                 step = PAGES_STEP,
                 format = { if (it == 0) "Off" else "$it" },
                 onValueChange = { v -> viewModel.edit(PlanField.WEEKLY_PAGES) { it.copy(weeklyReadingPages = v) } },
-                lockedMin = if (canLoosen(PlanField.WEEKLY_PAGES)) null else plan.weeklyReadingPages,
-                lockReason = weeklyLockHint(state, PlanField.WEEKLY_PAGES, LockDirection.UP)
+                lockedMin = if (canLoosen(PlanField.WEEKLY_PAGES)) null else ceiling.weeklyReadingPages,
+                lockReason = weeklyLockHint(state, PlanField.WEEKLY_PAGES, LockDirection.UP, "${ceiling.weeklyReadingPages} pages")
             )
             val read = pagesRead
             if (plan.weeklyReadingPages > 0 && read != null) {
@@ -257,7 +260,7 @@ fun WeeklyPlanScreen(
             SwitchRow(
                 label = "Charge for switching tracking off",
                 checked = plan.accessibilityPenaltyEnabled,
-                enabled = !plan.accessibilityPenaltyEnabled || canLoosen(PlanField.ACCESSIBILITY_PENALTY),
+                enabled = !plan.accessibilityPenaltyEnabled || !ceiling.accessibilityPenaltyEnabled || canLoosen(PlanField.ACCESSIBILITY_PENALTY),
                 onChange = { on -> viewModel.edit(PlanField.ACCESSIBILITY_PENALTY) { it.copy(accessibilityPenaltyEnabled = on) } }
             )
         }
@@ -341,7 +344,7 @@ fun WeeklyPlanScreen(
             apps = apps,
             labelOf = viewModel::label,
             initiallySelected = plan.blockedPackages,
-            lockedPackages = if (canLoosen(PlanField.BLOCKED_APPS)) emptySet() else plan.blockedPackages,
+            lockedPackages = if (canLoosen(PlanField.BLOCKED_APPS)) emptySet() else ceiling.blockedPackages,
             onDismiss = { pickerOpen = false },
             onConfirm = { chosen ->
                 viewModel.edit(PlanField.BLOCKED_APPS) { it.copy(blockedPackages = chosen) }
@@ -472,7 +475,7 @@ private fun ChoiceChip(label: String, selected: Boolean, enabled: Boolean, onCli
 private fun BlockedApps(
     packages: Set<String>,
     labelOf: (String) -> String,
-    removable: Boolean,
+    isRemovable: (String) -> Boolean,
     onRemove: (String) -> Unit,
     onAdd: () -> Unit
 ) {
@@ -482,6 +485,7 @@ private fun BlockedApps(
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         packages.sortedBy { labelOf(it).lowercase() }.forEach { pkg ->
+            val removable = isRemovable(pkg)
             val shape = RoundedCornerShape(50)
             Text(
                 text = if (removable) "${labelOf(pkg)}  ×" else labelOf(pkg),

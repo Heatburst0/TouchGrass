@@ -137,7 +137,7 @@ fun FocusScreen(
             ) {
                 StartNowCard(
                     blocked = blocked,
-                    lockedBlocked = if (canRemoveBlocked) emptySet() else remembered,
+                    lockedBlocked = if (canRemoveBlocked) emptySet() else weeklyPlan.ceiling.blockedPackages,
                     apps = apps,
                     labelOf = viewModel::label,
                     syncToLaptop = syncToLaptop,

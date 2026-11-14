@@ -1,5 +1,6 @@
 package com.example.touchgrass.features.reading.quiz
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -56,6 +57,54 @@ class LocalQuizGeneratorTest {
             val answer = q.options[q.correctIndex].lowercase()
             q.options.filterIndexed { i, _ -> i != q.correctIndex }
                 .forEach { assertNotEquals(answer, it.lowercase()) }
+        }
+    }
+
+    /** Text like a real book page: names, OCR line-break joins ("flower-they"), mixed word forms. */
+    private val bookPage = """
+        Joseph Duveen once controlled the art market of London and Paris with remarkable shrewdness.
+        To prevent this you need to starve the other person of your presence, and it will work.
+        Buyers wanted paintings, and the dealers wanted buyers, but Joseph wanted control over both.
+        During the tulipomania everyone traded bulbs, flower-they called it madness, with real eagerness.
+        People admired his patience, his boldness and his calmness when rivals panicked and complained.
+        The collectors hesitated, wondered, and finally purchased whatever the master recommended to them.
+        His absence created mystery, and that mystery increased the respect people showed toward him.
+    """.trimIndent()
+
+    @Test
+    fun `distractors are never names or OCR line-break joins for a common-word blank`() {
+        val names = setOf("joseph", "duveen", "london", "paris")
+        (1..40).forEach { seed ->
+            LocalQuizGenerator.generate(bookPage, 3, Random(seed)).forEach { q ->
+                val answer = q.options[q.correctIndex]
+                q.options.forEach { assertFalse("hyphen join '$it' (seed $seed)", '-' in it) }
+                if (answer.first().isLowerCase()) {
+                    q.options.forEach { assertFalse("name '$it' for '$answer' (seed $seed)", it.lowercase() in names) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a wrong option is never reused across questions in one quiz`() {
+        (1..40).forEach { seed ->
+            val wrong = LocalQuizGenerator.generate(bookPage, 3, Random(seed))
+                .flatMap { q -> q.options.filterIndexed { i, _ -> i != q.correctIndex }.map { it.lowercase() } }
+            assertEquals("seed $seed reused $wrong", wrong.size, wrong.toSet().size)
+        }
+    }
+
+    @Test
+    fun `wrong options share the answer's word form when the page has enough of them`() {
+        // -ness nouns and -ed verbs are plentiful here: a "-ness" blank shouldn't offer verbs.
+        (1..40).forEach { seed ->
+            LocalQuizGenerator.generate(bookPage, 3, Random(seed)).forEach { q ->
+                val answer = q.options[q.correctIndex].lowercase()
+                if (answer.endsWith("ness") || answer.endsWith("ed")) {
+                    val suffix = if (answer.endsWith("ness")) "ness" else "ed"
+                    q.options.forEach { assertTrue("'$it' vs '$answer' (seed $seed)", it.lowercase().endsWith(suffix)) }
+                }
+            }
         }
     }
 

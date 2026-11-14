@@ -258,10 +258,12 @@ fun DoomscrollDashboard(viewModel: DashboardViewModel, onOpenWeeklyPlan: () -> U
             WeeklyLockBadge(weeklyPlan, onClick = onOpenWeeklyPlan, modifier = Modifier.align(Alignment.Start))
             Spacer(Modifier.height(6.dp))
         }
+        val shortsCeiling = weeklyPlan.ceiling.shortsDailyLimit
         LimitCard(
             limit = limit,
-            // Locked: raising waits for the weekend (or a paid unlock), so cap at today's value.
-            lockHint = weeklyLockHint(weeklyPlan, PlanField.SHORTS_LIMIT, LockDirection.DOWN),
+            // Locked: free up to the week's committed limit; past it waits for the weekend.
+            ceiling = shortsCeiling,
+            lockHint = weeklyLockHint(weeklyPlan, PlanField.SHORTS_LIMIT, LockDirection.DOWN, "$shortsCeiling"),
             onLimitChange = { viewModel.updateShortsLimit(it) }
         )
 
@@ -502,7 +504,7 @@ private fun GoalRow(title: String, detail: String, trailing: String, trailingOk:
 private const val MAX_LIMIT = 50
 
 @Composable
-private fun LimitCard(limit: Int, lockHint: String?, onLimitChange: (Int) -> Unit) {
+private fun LimitCard(limit: Int, ceiling: Int, lockHint: String?, onLimitChange: (Int) -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -517,8 +519,7 @@ private fun LimitCard(limit: Int, lockHint: String?, onLimitChange: (Int) -> Uni
             range = 1..MAX_LIMIT,
             onValueChange = onLimitChange,
             caption = { "Blocks Shorts after $it videos" },
-            // Locked: raising waits for the weekend (or a paid unlock), so cap at today's value.
-            lockedMax = if (lockHint != null) limit else null,
+            lockedMax = if (lockHint != null) ceiling else null,
             lockReason = lockHint
         )
     }

@@ -30,43 +30,108 @@ object LocalQuizGenerator {
         val clean = text.replace(Regex("\\s+"), " ").trim()
         val sentences = clean.split(SENTENCE_SPLIT)
             .filter { it.length in MIN_SENTENCE_LEN..MAX_SENTENCE_LEN }
+        val names = properNouns(clean)
         val pool = WORD.findAll(clean).map { it.value }.filter(::isKeyword)
             .distinctBy { it.lowercase() }.toList()
+        val used = mutableSetOf<String>() // wrong options already shown in this quiz
 
-        val questions = sentences.shuffled(random).mapNotNull { question(it, pool, random) }.take(count)
+        val questions = sentences.shuffled(random)
+            .asSequence()
+            .mapNotNull { question(it, pool, names, used, random) }
+            .take(count)
+            .toList()
         if (questions.size < count) {
             throw QuizGenerationException("Not enough readable text on these pages for a quiz.")
         }
         return questions
     }
 
-    private fun isKeyword(word: String) = word.length >= MIN_WORD_LEN && word.lowercase() !in STOPWORDS
+    // "flower-they" / "dead-an": OCR joins words across a line break — never a real option.
+    private fun isKeyword(word: String) =
+        word.length >= MIN_WORD_LEN && word.lowercase() !in STOPWORDS && '-' !in word && '\'' !in word
 
-    private fun question(sentence: String, pool: List<String>, random: Random): QuizQuestion? {
+    private fun question(
+        sentence: String,
+        pool: List<String>,
+        names: Set<String>,
+        used: MutableSet<String>,
+        random: Random
+    ): QuizQuestion? {
         val inSentence = WORD.findAll(sentence).map { it.value }.filter(::isKeyword).toList()
         if (inSentence.isEmpty()) return null
         val sentenceWords = inSentence.map { it.lowercase() }.toSet()
-        // Longer words carry more meaning; pick among the longest few for variety.
-        val answer = inSentence.sortedByDescending { it.length }.take(3).random(random)
+        // Longer words carry more meaning; common words before names (a name blank is
+        // trivia, and names make poor wrong options for everything else).
+        val candidates = inSentence
+            .sortedWith(compareBy<String> { it.lowercase() in names }.thenByDescending { it.length })
+            .take(4)
+            .shuffled(random)
+        for (answer in candidates) {
+            val distractors = distractorsFor(answer, pool, sentenceWords, names, used, random) ?: continue
+            used += distractors.map { it.lowercase() }
+            val options = (distractors + answer).shuffled(random)
+            val blanked = sentence.replaceFirst(Regex("\\b${Regex.escape(answer)}\\b"), BLANK)
+            return QuizQuestion(
+                question = "Fill in the blank: \"$blanked\"",
+                options = options,
+                correctIndex = options.indexOf(answer)
+            )
+        }
+        return null
+    }
 
-        // Similar-length words first, shuffled within a length (keys drawn once so the sort is stable).
-        val distractors = pool.filter { it.lowercase() !in sentenceWords }
-            .filter { kotlin.math.abs(it.length - answer.length) <= MAX_LEN_DIFF }
-            .map { it to kotlin.math.abs(it.length - answer.length) + random.nextDouble() }
+    /**
+     * Three wrong options that could plausibly fill the blank: same kind of word (a name
+     * for a name, never for a common word), same word form ("-ness" for "-ness", "-ed" for
+     * "-ed") whenever the answer has one, similar length, not used earlier in the quiz.
+     * Null when the page can't supply that — the caller tries another word.
+     */
+    private fun distractorsFor(
+        answer: String,
+        pool: List<String>,
+        sentenceWords: Set<String>,
+        names: Set<String>,
+        used: Set<String>,
+        random: Random
+    ): List<String>? {
+        val isName = answer.lowercase() in names
+        val form = wordForm(answer)
+        val eligible = pool.filter {
+            val w = it.lowercase()
+            w !in sentenceWords && w !in used && (w in names) == isName &&
+                kotlin.math.abs(it.length - answer.length) <= MAX_LEN_DIFF
+        }
+        val sameForm = eligible.filter { wordForm(it) == form }
+        // A recognisable form must be matched; plain words may fall back to any form.
+        val source = if (form != null || sameForm.size >= OPTION_COUNT - 1) sameForm else eligible
+        val picked = source
+            .map { it to kotlin.math.abs(it.length - answer.length) + random.nextDouble() } // keys drawn once
             .sortedBy { it.second }
-            .map { it.first }
-            .map { matchCase(it, answer) }
+            .map { matchCase(it.first, answer) }
             .distinctBy { it.lowercase() }
             .take(OPTION_COUNT - 1)
-        if (distractors.size < OPTION_COUNT - 1) return null
+        return picked.takeIf { it.size == OPTION_COUNT - 1 }
+    }
 
-        val options = (distractors + answer).shuffled(random)
-        val blanked = sentence.replaceFirst(Regex("\\b${Regex.escape(answer)}\\b"), BLANK)
-        return QuizQuestion(
-            question = "Fill in the blank: \"$blanked\"",
-            options = options,
-            correctIndex = options.indexOf(answer)
-        )
+    private val FORMS = listOf("tion", "sion", "ness", "ment", "ity", "ous", "ful", "less", "able", "ible", "ing", "ed", "ly")
+
+    /** The word's grammatical ending, or null for a plain word. */
+    private fun wordForm(word: String): String? = FORMS.firstOrNull { word.lowercase().endsWith(it) }
+
+    /** Words that only ever appear capitalized, at least once mid-sentence: names and places. */
+    private fun properNouns(text: String): Set<String> {
+        val capitalizedMid = mutableSetOf<String>()
+        val seenLower = mutableSetOf<String>()
+        WORD.findAll(text).forEach { m ->
+            val w = m.value
+            if (w.first().isLowerCase()) {
+                seenLower += w.lowercase()
+            } else {
+                val before = text.substring(0, m.range.first).trimEnd()
+                if (before.isNotEmpty() && before.last() !in ".!?\"") capitalizedMid += w.lowercase()
+            }
+        }
+        return capitalizedMid - seenLower
     }
 
     /** Give distractors the answer's capitalization so case doesn't give it away. */
