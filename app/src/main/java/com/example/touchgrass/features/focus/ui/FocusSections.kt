@@ -138,7 +138,10 @@ private fun Tile(
 internal fun WeeklyQuotasCard(rows: List<TargetRow>, onManage: () -> Unit) {
     SectionCard(Modifier.clickable(onClick = onManage)) {
         if (rows.isEmpty()) {
-            Text("No quotas yet", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "No weekly quotas yet — set one ›",
+                color = GrassGreen, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
+            )
             Text(
                 "e.g. at least 10 h a week in TouchGrass on VS Code.",
                 color = TextSecondary, fontSize = 12.sp
@@ -165,11 +168,10 @@ internal fun WeeklyQuotasCard(rows: List<TargetRow>, onManage: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Text("+${rows.size - QUOTA_PREVIEW} more", color = TextSecondary, fontSize = 12.sp)
         }
-        Spacer(Modifier.height(12.dp))
-        Text(
-            if (rows.isEmpty()) "Set a quota ›" else "Manage ›",
-            color = GrassGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold
-        )
+        if (rows.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("Manage ›", color = GrassGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 

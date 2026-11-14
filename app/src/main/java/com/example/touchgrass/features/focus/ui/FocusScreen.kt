@@ -29,6 +29,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
 import com.example.touchgrass.features.focus.FocusPhase
@@ -78,7 +79,7 @@ fun FocusScreen(
     val blocked = remembered.ifEmpty { ScreenTimeNudger.WATCHED_PACKAGES }
     val canRemoveBlocked = !weeklyPlan.locked || PlanField.BLOCKED_APPS in weeklyPlan.readyUnlocks
 
-    // Accessibility must be on for any blocking to work; laptop status goes stale — refresh on resume.
+    // Accessibility must be on for any blocking to work.
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var accessibilityOn by remember { mutableStateOf(isAccessibilityEnabled(context)) }
@@ -86,7 +87,6 @@ fun FocusScreen(
         val obs = LifecycleEventObserver { _, e ->
             if (e == Lifecycle.Event.ON_RESUME) {
                 accessibilityOn = isAccessibilityEnabled(context)
-                viewModel.refreshLaptop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -104,6 +104,19 @@ fun FocusScreen(
         now = System.currentTimeMillis()
     }
     val phase = focusPhaseAt(active, now)
+    val sessionRunning = phase is FocusPhase.Focusing || phase is FocusPhase.OnBreak
+
+    // Reload targets on entry/resume too: a missed realtime update or failed initial
+    // fetch must not leave quotas empty. Keep progress live during focus AND breaks.
+    LaunchedEffect(lifecycleOwner, viewModel, sessionRunning) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.refreshFocusData()
+            while (sessionRunning) {
+                delay(60_000)
+                viewModel.refreshQuotaUsage()
+            }
+        }
+    }
 
     // When the session naturally completes while the screen is open, record it.
     LaunchedEffect(phase is FocusPhase.Done) {
@@ -208,7 +221,7 @@ fun FocusScreen(
             LaptopCard(status = laptopStatus, onOpenLaptopRules = onOpenLaptopRules)
         }
 
-        if (phase == FocusPhase.Idle && suggestions.isNotEmpty()) {
+        if (suggestions.isNotEmpty()) {
             FocusSection(
                 label = "Time sinks",
                 explanation = "Social & entertainment apps you used most this week that focus doesn't block yet."

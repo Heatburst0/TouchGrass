@@ -25,6 +25,7 @@ import com.example.touchgrass.features.worktargets.ui.TargetRow
 import com.example.touchgrass.features.worktargets.ui.buildTargetRows
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -132,10 +133,17 @@ class FocusViewModel @Inject constructor(
         }
     }
 
-    /** On resume: fresh agent status and quota progress (both change while you're away). */
-    fun refreshLaptop() {
-        viewModelScope.launch { laptopStatus.value = laptopStatusRepo.status() }
-        viewModelScope.launch { workTargets.refreshUsage() }
+    /** Screen-owned refresh: cancellation stops requests when Focus is no longer visible. */
+    suspend fun refreshFocusData() {
+        coroutineScope {
+            launch { laptopStatus.value = laptopStatusRepo.status() }
+            launch { workTargets.refresh() }
+        }
+    }
+
+    /** Usage isn't delivered by work-target realtime updates; poll during a session. */
+    suspend fun refreshQuotaUsage() {
+        workTargets.refreshUsage()
     }
 
     fun start(config: FocusConfig, syncToLaptop: Boolean, blockSites: Boolean) =
