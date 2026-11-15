@@ -86,7 +86,7 @@ val PRODUCTIVITY_TOOLS = listOf(
     ProductivityTool(
         id = "weekly_plan",
         title = "Weekly plan",
-        description = "Lock force read, Shorts limit, blocked apps and reading goals until the weekend",
+        description = "Choose rules for weekdays and weekends, then lock your plan",
         route = "weekly_plan"
     ),
     ProductivityTool(
@@ -143,17 +143,17 @@ class ToolsHubViewModel @Inject constructor(
     // Both go through the weekly plan (which also disarms an owed gate when turned off).
     fun setForceRead(enabled: Boolean) {
         viewModelScope.launch {
-            val result = weeklyPlanRepo.update { it.copy(forceReadEnabled = enabled) }
-            if (PlanField.FORCE_READ_ENABLED in result.refused) {
-                lockMessage.value = "Locked by your weekly plan — force read stays on until the weekend."
+            val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEnabled = enabled) }
+            if (result.refused.any { it == PlanField.FORCE_READ_ENABLED || it == PlanField.WEEKEND }) {
+                lockMessage.value = "Locked by your weekly plan — force read stays on until the lock ends."
             }
         }
     }
 
     fun setNudgeInterval(minutes: Int) {
         viewModelScope.launch {
-            val result = weeklyPlanRepo.update { it.copy(forceReadEveryMin = minutes) }
-            if (PlanField.FORCE_READ_INTERVAL in result.refused) {
+            val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEveryMin = minutes) }
+            if (result.refused.any { it == PlanField.FORCE_READ_INTERVAL || it == PlanField.WEEKEND }) {
                 lockMessage.value = "Locked by your weekly plan — you can shorten the interval, not lengthen it."
             }
         }
@@ -235,7 +235,7 @@ fun ToolsHubScreen(
                 onClick = { tool.route?.let(onOpenRoute) },
                 extraContent = if (tool.id == "nudges") {
                     {
-                        if (weeklyPlan.locked) {
+                        if (weeklyPlan.fieldLocked(if (weeklyPlan.weekendToday) PlanField.WEEKEND else PlanField.FORCE_READ_ENABLED)) {
                             Spacer(Modifier.height(10.dp))
                             WeeklyLockBadge(weeklyPlan, onClick = { onOpenRoute("weekly_plan") })
                         }

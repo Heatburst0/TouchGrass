@@ -5,19 +5,23 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 
-/** Whether the plan is locked and the next relevant local-week boundary. */
-data class LockWindow(val locked: Boolean, val lockedUntil: Instant?, val nextLockAt: Instant?)
+/** Whether a manual lock is active and whether it protects weekend rules. */
+data class LockWindow(
+    val locked: Boolean,
+    val lockedUntil: Instant?,
+    val coversWeekend: Boolean = false
+)
 
 /** A paid request to relax one commitment after a cooling-off period. */
 data class UnlockRequest(val field: PlanField, val requestedAtMs: Long)
 
-/** Pure rules for weekday commitments and delayed paid unlocks. */
+/** Pure rules for manual commitments and delayed paid unlocks. */
 object WeeklyLock {
     const val UNLOCK_COST_POINTS: Int = 200
     const val UNLOCK_COOLDOWN_MS: Long = 24 * 60 * 60_000L
 
     /** Returns fields that reduce an existing commitment. */
-    fun looseningFields(locked: WeeklyPlan, proposed: WeeklyPlan): Set<PlanField> {
+    fun looseningFields(locked: WeeklyPlan, proposed: WeeklyPlan, lockWeekend: Boolean = false): Set<PlanField> {
         val fields = mutableSetOf<PlanField>()
         if (locked.forceReadEnabled && !proposed.forceReadEnabled) {
             fields.add(PlanField.FORCE_READ_ENABLED)
@@ -42,20 +46,25 @@ object WeeklyLock {
         ) {
             fields.add(PlanField.FOCUS_QUOTAS)
         }
+        if (lockWeekend &&
+            looseningFields(locked.weekendPlan(), proposed.weekendPlan(), false).any {
+                it in setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED, PlanField.FORCE_READ_INTERVAL)
+            }
+        ) fields.add(PlanField.WEEKEND)
         return fields.toSet()
     }
 
-    /** Uses local start-of-day boundaries so daylight-saving transitions are respected. */
-    fun lockWindow(now: Instant, zone: ZoneId): LockWindow {
-        val date = now.atZone(zone).toLocalDate()
-        val locked = date.dayOfWeek.value < DayOfWeek.SATURDAY.value
-        return if (locked) {
-            val saturday = date.with(TemporalAdjusters.nextOrSame(DayOfWeek.SATURDAY))
-            LockWindow(true, saturday.atStartOfDay(zone).toInstant(), null)
-        } else {
-            val monday = date.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
-            LockWindow(false, null, monday.atStartOfDay(zone).toInstant())
-        }
+    /** Local midnight respects DST; the selected boundary is always in the future. */
+    fun lockUntil(now: Instant, zone: ZoneId, throughWeekend: Boolean): Instant {
+        val day = if (throughWeekend) DayOfWeek.MONDAY else DayOfWeek.SATURDAY
+        return now.atZone(zone).toLocalDate().with(TemporalAdjusters.next(day))
+            .atStartOfDay(zone).toInstant()
+    }
+
+    fun lockWindow(now: Instant, zone: ZoneId, lockedUntil: Instant?, clockTrusted: Boolean = true): LockWindow {
+        val active = lockedUntil != null && (!clockTrusted || now < lockedUntil)
+        return LockWindow(active, lockedUntil, coversWeekend =
+            lockedUntil?.atZone(zone)?.dayOfWeek == DayOfWeek.MONDAY)
     }
 
     /** Saturates at the last representable timestamp instead of overflowing. */
@@ -69,13 +78,11 @@ object WeeklyLock {
     fun isUnlockReady(request: UnlockRequest, nowMs: Long): Boolean =
         nowMs >= unlockReadyAt(request)
 
-    /** Keeps locked fields unless the proposal tightens them or their unlock is ready. */
-    /**
-     * The week's ceiling: the plan as it stood when this lock window began (or at commit).
-     * Loosening is judged against it — not against the latest edit — so a setting can move
-     * freely between the committed value and anything stricter all week. [ceilingWeekEndMs]
-     * identifies the window the stored [ceiling] belongs to; a new window starts fresh.
-     */
+    fun unlockLive(request: UnlockRequest, window: LockWindow): Boolean =
+        window.locked && (request.field != PlanField.WEEKEND || window.coversWeekend) &&
+            window.lockedUntil?.let { request.requestedAtMs < it.toEpochMilli() } == true
+
+    /** The ceiling belongs to one manual lock, identified by its expiry. */
     fun ceilingFor(
         ceiling: WeeklyPlan?,
         ceilingWeekEndMs: Long?,
@@ -92,7 +99,7 @@ object WeeklyLock {
     }
 
     /** A paid unlock used on [fields] raises the ceiling for those fields to what was [saved]. */
-    fun widen(ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>): WeeklyPlan {
+    fun widen(ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>, lockWeekend: Boolean = false): WeeklyPlan {
         var c = ceiling
         if (PlanField.FORCE_READ_ENABLED in fields) c = c.copy(forceReadEnabled = saved.forceReadEnabled)
         if (PlanField.FORCE_READ_INTERVAL in fields) c = c.copy(forceReadEveryMin = saved.forceReadEveryMin)
@@ -103,6 +110,10 @@ object WeeklyLock {
             c = c.copy(accessibilityPenaltyEnabled = saved.accessibilityPenaltyEnabled)
         }
         if (PlanField.FOCUS_QUOTAS in fields) c = c.copy(focusQuotaMinutes = saved.focusQuotaMinutes)
+        if (lockWeekend) {
+            c = c.copy(weekend = (if (PlanField.WEEKEND in fields) saved else ceiling)
+                .weekendPlan().asWeekendOverrides())
+        }
         return c
     }
 
@@ -113,7 +124,7 @@ object WeeklyLock {
         readyUnlocks: Set<PlanField>
     ): WeeklyPlan {
         if (!window.locked) return proposed
-        val loosening = looseningFields(locked, proposed)
+        val loosening = looseningFields(locked, proposed, window.coversWeekend)
         fun allowed(field: PlanField): Boolean = field !in loosening || field in readyUnlocks
 
         val forceReadEnabled = if (allowed(PlanField.FORCE_READ_ENABLED)) {
@@ -125,7 +136,7 @@ object WeeklyLock {
             locked,
             proposed.copy(forceReadEnabled = forceReadEnabled)
         )
-        return WeeklyPlan(
+        val saved = WeeklyPlan(
             forceReadEnabled = forceReadEnabled,
             forceReadEveryMin = if (!intervalLoosens || PlanField.FORCE_READ_INTERVAL in readyUnlocks) {
                 proposed.forceReadEveryMin
@@ -140,7 +151,16 @@ object WeeklyLock {
             } else {
                 locked.accessibilityPenaltyEnabled
             },
-            focusQuotaMinutes = if (allowed(PlanField.FOCUS_QUOTAS)) proposed.focusQuotaMinutes else locked.focusQuotaMinutes
+            focusQuotaMinutes = if (allowed(PlanField.FOCUS_QUOTAS)) proposed.focusQuotaMinutes else locked.focusQuotaMinutes,
+            weekend = proposed.weekend
         )
+        if (!window.coversWeekend) return saved
+        val weekend = applyChange(
+            locked.weekendPlan(), proposed.weekendPlan(), window.copy(coversWeekend = false),
+            if (PlanField.WEEKEND in readyUnlocks) setOf(
+                PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED, PlanField.FORCE_READ_INTERVAL
+            ) else emptySet()
+        )
+        return if (saved.weekendPlan().asWeekendOverrides() == weekend.asWeekendOverrides()) saved else saved.copy(weekend = weekend.asWeekendOverrides())
     }
 }

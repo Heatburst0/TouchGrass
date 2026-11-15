@@ -107,7 +107,7 @@ fun WorkTargetEditor(
             when {
                 criteriaLocked -> {
                     Text(targetTitle(appLabel.ifBlank { appName }, project), color = TextPrimary, fontSize = 14.sp)
-                    Hint("🔒 Locked with this target's quota until the weekend.", AmberWarn)
+                    Hint("🔒 Locked with this target's quota until the lock ends.", AmberWarn)
                 }
                 noLaptopData -> {
                     OutlinedTextField(
@@ -145,7 +145,7 @@ fun WorkTargetEditor(
                 onValueChange = { quota = it },
                 // While locked, the quota can't go below what's committed (the plan would refuse it).
                 lockedMin = if (quotaHeld) quotaFloor else null,
-                lockReason = "🔒 Weekly plan: can only go up until the weekend"
+                lockReason = "🔒 Weekly plan: can only go up until the lock ends"
             )
 
             Row(verticalAlignment = Alignment.CenterVertically) {

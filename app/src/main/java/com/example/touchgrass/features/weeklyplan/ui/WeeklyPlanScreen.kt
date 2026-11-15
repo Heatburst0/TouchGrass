@@ -2,12 +2,9 @@ package com.example.touchgrass.features.weeklyplan.ui
 
 import com.example.touchgrass.features.worktargets.WorkTargetUsage
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,8 +19,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,24 +31,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.discipline.WeeklyLock
-import com.example.touchgrass.core.discipline.WeeklyPlan
-import com.example.touchgrass.core.rewards.RewardsManager
-import com.example.touchgrass.features.focus.AppInfo
-import com.example.touchgrass.features.focus.InstalledApps
 import com.example.touchgrass.features.focus.ui.AppPickerDialog
 import com.example.touchgrass.features.reading.ui.PointsChip
-import com.example.touchgrass.features.weeklyplan.WeeklyPlanRepository
-import com.example.touchgrass.features.weeklyplan.WeeklyPlanState
 import com.example.touchgrass.presentation.tools.NUDGE_INTERVAL_CHOICES
 import com.example.touchgrass.ui.components.BackTopBar
 import com.example.touchgrass.ui.components.ValueSlider
@@ -61,69 +47,15 @@ import com.example.touchgrass.ui.theme.AmberWarn
 import com.example.touchgrass.ui.theme.GrassGreen
 import com.example.touchgrass.ui.theme.Ink
 import com.example.touchgrass.ui.theme.InkBorder
-import com.example.touchgrass.ui.theme.InkElevated
 import com.example.touchgrass.ui.theme.TextPrimary
 import com.example.touchgrass.ui.theme.TextSecondary
-import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import javax.inject.Inject
 
 private const val SHORTS_MIN = 1
 private const val SHORTS_MAX = 50
 private const val PAGES_STEP = 1 // any page count, like the Shorts limit
 private const val PAGES_MAX = 500
 private const val REFRESH_MS = 30_000L
-private const val HOUR_MS = 3_600_000L
-
-@HiltViewModel
-class WeeklyPlanViewModel @Inject constructor(
-    private val repo: WeeklyPlanRepository,
-    rewards: RewardsManager,
-    private val installedApps: InstalledApps
-) : ViewModel() {
-    val state: StateFlow<WeeklyPlanState> = repo.state
-    val points: StateFlow<Int> = rewards.pointsBalance
-    val readingProgress: StateFlow<Int?> = repo.readingProgress
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-    val apps = MutableStateFlow<List<AppInfo>>(emptyList())
-    val message = MutableStateFlow<String?>(null)
-
-    init {
-        viewModelScope.launch { apps.value = installedApps.launchable() }
-    }
-
-    fun refresh() = repo.refresh()
-    fun label(pkg: String): String = installedApps.label(pkg)
-
-    /** One entry point for every card; a refused loosening explains itself. */
-    fun edit(field: PlanField, transform: (WeeklyPlan) -> WeeklyPlan) {
-        viewModelScope.launch {
-            if (field in repo.update(transform).refused) {
-                message.value = "Locked until the weekend — request an unlock to loosen this."
-            }
-        }
-    }
-
-    fun commit() {
-        viewModelScope.launch { repo.commit() }
-    }
-
-    fun requestUnlock(field: PlanField) {
-        viewModelScope.launch {
-            message.value = when {
-                repo.requestUnlock(field) -> "Unlock requested — you can loosen it in 24 h."
-                points.value < WeeklyLock.UNLOCK_COST_POINTS ->
-                    "You need ${WeeklyLock.UNLOCK_COST_POINTS} pts to unlock (you have ${points.value})."
-                else -> "Couldn't request an unlock right now."
-            }
-        }
-    }
-}
 
 /** Where every weekly-lockable setting lives together (each feature also edits its own). */
 @Composable
@@ -137,7 +69,7 @@ fun WeeklyPlanScreen(
     val pagesRead by viewModel.readingProgress.collectAsState()
     val apps by viewModel.apps.collectAsState()
     val message by viewModel.message.collectAsState()
-    var confirmCommit by remember { mutableStateOf(false) }
+    var confirmLock by remember { mutableStateOf(false) }
     var unlockField by remember { mutableStateOf<PlanField?>(null) }
     var pickerOpen by remember { mutableStateOf(false) }
 
@@ -151,8 +83,7 @@ fun WeeklyPlanScreen(
     LockMessageToast(message) { viewModel.message.value = null }
 
     val plan = state.plan
-    // While locked, bounds come from the week's ceiling (what was committed): anything
-    // between it and stricter is free; only going past it needs the weekend or an unlock.
+    // While locked, values can move freely between the original bound and stricter.
     val ceiling = state.ceiling
     val canLoosen = { field: PlanField -> !state.locked || field in state.readyUnlocks }
     val lockStatus: @Composable (PlanField) -> Unit = { field ->
@@ -170,12 +101,13 @@ fun WeeklyPlanScreen(
     ) {
         BackTopBar(
             title = "Weekly plan",
-            subtitle = "Set it once, stick to it Mon–Fri",
+            subtitle = "Choose your rules and when to lock them",
             onBack = onBack,
             trailing = { PointsChip(points) }
         )
 
         StatusBanner(state)
+        Text(if (state.weekendToday && plan.weekend != null) "Today: weekend rules" else "Today: weekday rules", color = TextSecondary, fontSize = 12.sp)
 
         PlanCard("Force read", "Your book takes over after entertainment time", { lockStatus(PlanField.FORCE_READ_ENABLED) }) {
             SwitchRow(
@@ -216,6 +148,8 @@ fun WeeklyPlanScreen(
                 lockReason = weeklyLockHint(state, PlanField.SHORTS_LIMIT, LockDirection.DOWN, "${ceiling.shortsDailyLimit}")
             )
         }
+
+        WeekendPlanCard(state, viewModel, onUnlock = { unlockField = PlanField.WEEKEND })
 
         PlanCard("Blocked during focus", "Apps every focus session blocks", { lockStatus(PlanField.BLOCKED_APPS) }) {
             BlockedApps(
@@ -284,14 +218,19 @@ fun WeeklyPlanScreen(
             )
         }
 
-        if (!state.committed) {
+        if (!state.locked) {
             Button(
-                onClick = { confirmCommit = true },
+                onClick = { confirmLock = true },
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = GrassGreen, contentColor = Ink)
             ) {
-                Text("Commit & lock this plan", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("Lock plan", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        if (state.locked && !state.window.coversWeekend) {
+            TextButton(onClick = { viewModel.extendThroughWeekend() }, modifier = Modifier.fillMaxWidth()) {
+                Text("Extend through the weekend", color = GrassGreen)
             }
         }
         Text(
@@ -303,21 +242,11 @@ fun WeeklyPlanScreen(
         Spacer(Modifier.height(8.dp))
     }
 
-    if (confirmCommit) {
-        AlertDialog(
-            onDismissRequest = { confirmCommit = false },
-            title = { Text("Lock this plan?") },
-            text = {
-                Text(
-                    "From Monday 00:00 to Saturday 00:00 every week, these settings can only get stricter. " +
-                        "Loosening one costs ${WeeklyLock.UNLOCK_COST_POINTS} pts and a 24 h wait. Weekends are free to edit."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.commit(); confirmCommit = false }) { Text("Lock it", color = GrassGreen) }
-            },
-            dismissButton = { TextButton(onClick = { confirmCommit = false }) { Text("Not yet") } }
-        )
+    if (confirmLock) {
+        LockPlanDialog(onDismiss = { confirmLock = false }, onLock = {
+            viewModel.lockPlan(it)
+            confirmLock = false
+        })
     }
 
     unlockField?.let { field ->
@@ -327,7 +256,7 @@ fun WeeklyPlanScreen(
             text = {
                 Text(
                     "Spend ${WeeklyLock.UNLOCK_COST_POINTS} pts (you have $points). After 24 h you can loosen " +
-                        "this setting once. Unused unlocks expire at the weekend."
+                        "this setting once. Unused unlocks expire when this lock ends."
                 )
             },
             confirmButton = {
@@ -352,181 +281,4 @@ fun WeeklyPlanScreen(
             }
         )
     }
-}
-
-@Composable
-private fun StatusBanner(state: WeeklyPlanState) {
-    val (color, text) = when {
-        !state.committed -> TextSecondary to "Draft — nothing is locked yet. Commit when you're happy with it."
-        state.locked -> AmberWarn to ("🔒 Locked until " + (state.window.lockedUntil?.let(::formatLockTime) ?: "the weekend") +
-            " · tighten anytime, loosening costs ${WeeklyLock.UNLOCK_COST_POINTS} pts + 24 h wait")
-        else -> GrassGreen to ("Weekend — edit freely. Locks again " +
-            (state.window.nextLockAt?.let(::formatLockTime) ?: "on Monday") + ".")
-    }
-    val shape = RoundedCornerShape(14.dp)
-    Text(
-        text = text,
-        color = color,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(color.copy(alpha = 0.10f))
-            .border(1.dp, color.copy(alpha = 0.35f), shape)
-            .padding(14.dp)
-    )
-}
-
-/** Per-field unlock state while locked: request, waiting, or ready to loosen once. */
-@Composable
-private fun FieldLockStatus(state: WeeklyPlanState, field: PlanField, onRequest: () -> Unit) {
-    if (!state.locked) return
-    val readyAt = state.pendingUnlocks[field]
-    when {
-        field in state.readyUnlocks -> Tag("UNLOCKED · 1 CHANGE", GrassGreen)
-        readyAt != null -> {
-            val hours = ((readyAt - state.asOfMs) / HOUR_MS + 1).coerceAtLeast(1)
-            Tag("UNLOCK IN ${hours}H", AmberWarn)
-        }
-        else -> Tag("REQUEST UNLOCK", AmberWarn, onClick = onRequest)
-    }
-}
-
-@Composable
-private fun PlanCard(
-    title: String,
-    subtitle: String,
-    trailing: @Composable () -> Unit,
-    content: @Composable () -> Unit
-) {
-    val shape = RoundedCornerShape(18.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(InkElevated)
-            .border(1.dp, InkBorder, shape)
-            .padding(18.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(title, color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            trailing()
-        }
-        Spacer(Modifier.height(2.dp))
-        Text(subtitle, color = TextSecondary, fontSize = 12.sp, lineHeight = 16.sp)
-        Spacer(Modifier.height(12.dp))
-        content()
-    }
-}
-
-@Composable
-private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(label, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            enabled = enabled,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Ink,
-                checkedTrackColor = GrassGreen,
-                uncheckedThumbColor = TextSecondary,
-                uncheckedTrackColor = InkBorder,
-                disabledCheckedTrackColor = GrassGreen.copy(alpha = 0.45f),
-                disabledCheckedThumbColor = Ink
-            )
-        )
-    }
-}
-
-@Composable
-private fun ChoiceChip(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(50)
-    Text(
-        text = label,
-        color = when {
-            selected -> Ink
-            enabled -> TextPrimary
-            else -> TextSecondary.copy(alpha = 0.5f)
-        },
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier
-            .clip(shape)
-            .background(if (selected) GrassGreen else Ink)
-            .border(1.dp, if (selected) GrassGreen else InkBorder, shape)
-            .clickable(enabled = enabled && !selected, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp)
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun BlockedApps(
-    packages: Set<String>,
-    labelOf: (String) -> String,
-    isRemovable: (String) -> Boolean,
-    onRemove: (String) -> Unit,
-    onAdd: () -> Unit
-) {
-    if (packages.isEmpty()) {
-        Text("Nothing yet — focus sessions use the default doomscroll apps.", color = TextSecondary, fontSize = 12.sp)
-        Spacer(Modifier.height(8.dp))
-    }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        packages.sortedBy { labelOf(it).lowercase() }.forEach { pkg ->
-            val removable = isRemovable(pkg)
-            val shape = RoundedCornerShape(50)
-            Text(
-                text = if (removable) "${labelOf(pkg)}  ×" else labelOf(pkg),
-                color = TextPrimary,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .clip(shape)
-                    .background(Ink)
-                    .border(1.dp, InkBorder, shape)
-                    .clickable(enabled = removable) { onRemove(pkg) }
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-            )
-        }
-        val addShape = RoundedCornerShape(50)
-        Text(
-            text = "+ Add app",
-            color = GrassGreen,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier
-                .clip(addShape)
-                .border(1.dp, GrassGreen.copy(alpha = 0.5f), addShape)
-                .clickable(onClick = onAdd)
-                .padding(horizontal = 12.dp, vertical = 7.dp)
-        )
-    }
-}
-
-@Composable
-private fun Tag(text: String, color: Color, onClick: (() -> Unit)? = null) {
-    val shape = RoundedCornerShape(50)
-    Text(
-        text = text,
-        color = color,
-        fontSize = 10.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 1.sp,
-        modifier = Modifier
-            .clip(shape)
-            .background(color.copy(alpha = 0.12f))
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-    )
 }

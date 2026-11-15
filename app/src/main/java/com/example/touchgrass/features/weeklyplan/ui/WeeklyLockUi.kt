@@ -23,10 +23,10 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val DAY = DateTimeFormatter.ofPattern("EEE")
-private val DAY_TIME = DateTimeFormatter.ofPattern("EEE, HH:mm")
+private val DAY_TIME = DateTimeFormatter.ofPattern("EEE HH:mm")
 
-/** "Sat, 00:00" in the device zone. */
-internal fun formatLockTime(instant: Instant): String = DAY_TIME.format(instant.atZone(ZoneId.systemDefault()))
+/** "Sat 00:00" in the commitment zone. */
+internal fun formatLockTime(instant: Instant, zone: ZoneId = ZoneId.systemDefault()): String = DAY_TIME.format(instant.atZone(zone))
 
 /** Which way a locked setting may still move. */
 enum class LockDirection(val word: String) { DOWN("down"), UP("up") }
@@ -42,8 +42,8 @@ fun weeklyLockHint(
     canOnlyGo: LockDirection,
     bound: String? = null
 ): String? {
-    if (!state.locked || field in state.readyUnlocks) return null
-    val until = state.window.lockedUntil?.let { DAY.format(it.atZone(ZoneId.systemDefault())) } ?: "the weekend"
+    if (!state.fieldLocked(field) || field in state.readyUnlocks) return null
+    val until = state.window.lockedUntil?.let { DAY.format(it.atZone(state.zone)) } ?: "resync"
     if (bound != null) {
         val kind = if (canOnlyGo == LockDirection.DOWN) "max" else "min"
         return "🔒 Weekly plan: $kind $bound until $until"
@@ -53,13 +53,13 @@ fun weeklyLockHint(
 
 /**
  * Small pill shown next to any setting the weekly plan controls; tapping opens the hub.
- * Renders nothing unless the plan is committed and currently locked.
+ * Renders nothing unless a manual lock is active.
  */
 @Composable
 fun WeeklyLockBadge(state: WeeklyPlanState, onClick: () -> Unit, modifier: Modifier = Modifier) {
     if (!state.locked) return
     val until = state.window.lockedUntil
-        ?.let { " until ${DAY.format(it.atZone(ZoneId.systemDefault()))}" }.orEmpty()
+        ?.let { " until ${DAY.format(it.atZone(state.zone))}" }.orEmpty()
     val shape = RoundedCornerShape(50)
     Text(
         text = "🔒 Weekly plan · locked$until ›",

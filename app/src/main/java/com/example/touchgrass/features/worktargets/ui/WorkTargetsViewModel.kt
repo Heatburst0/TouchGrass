@@ -85,7 +85,7 @@ class WorkTargetsViewModel @Inject constructor(
             if (original != null && lockedQuota &&
                 (original.appName != target.appName || original.project != target.project)
             ) {
-                message.value = "This target's quota is locked until the weekend — its app and project can't change."
+                message.value = "This target's quota is locked until the lock ends — its app and project can't change."
                 return@launch
             }
             val id = attempt("Couldn't save — check your connection.") { repo.save(target) } ?: return@launch
@@ -106,13 +106,13 @@ class WorkTargetsViewModel @Inject constructor(
         }
     }
 
-    /** A target whose quota is locked can't be deleted until the weekend (it'd drop the quota). */
+    /** A target whose quota is locked can't be deleted until the lock ends (it'd drop the quota). */
     fun delete(target: WorkTarget) {
         viewModelScope.launch {
             if (target.id in weeklyPlan.plan.focusQuotaMinutes) {
                 val result = weeklyPlan.update { it.copy(focusQuotaMinutes = it.focusQuotaMinutes - target.id) }
                 if (PlanField.FOCUS_QUOTAS in result.refused) {
-                    message.value = "This target's quota is locked by your weekly plan until the weekend."
+                    message.value = "This target's quota is locked by your weekly plan until the lock ends."
                     return@launch
                 }
             }

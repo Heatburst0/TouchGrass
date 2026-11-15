@@ -258,12 +258,13 @@ fun DoomscrollDashboard(viewModel: DashboardViewModel, onOpenWeeklyPlan: () -> U
             WeeklyLockBadge(weeklyPlan, onClick = onOpenWeeklyPlan, modifier = Modifier.align(Alignment.Start))
             Spacer(Modifier.height(6.dp))
         }
-        val shortsCeiling = weeklyPlan.ceiling.shortsDailyLimit
+        val shortsCeiling = weeklyPlan.effectiveCeiling.shortsDailyLimit
+        val shortsField = if (weeklyPlan.weekendToday) PlanField.WEEKEND else PlanField.SHORTS_LIMIT
         LimitCard(
             limit = limit,
-            // Locked: free up to the week's committed limit; past it waits for the weekend.
+            // Locked: free up to the ceiling for today's rules.
             ceiling = shortsCeiling,
-            lockHint = weeklyLockHint(weeklyPlan, PlanField.SHORTS_LIMIT, LockDirection.DOWN, "$shortsCeiling"),
+            lockHint = weeklyLockHint(weeklyPlan, shortsField, LockDirection.DOWN, "$shortsCeiling"),
             onLimitChange = { viewModel.updateShortsLimit(it) }
         )
 

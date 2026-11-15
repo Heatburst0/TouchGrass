@@ -54,11 +54,11 @@ class DashboardViewModel @Inject constructor(
     /** Refused changes (loosening while the weekly plan is locked) for a snackbar. */
     val lockMessage = MutableStateFlow<String?>(null)
 
-    /** Goes through the weekly plan: lowering always works; raising waits for the weekend. */
+    /** Goes through the weekly plan: edits respect the active manual lock. */
     fun updateShortsLimit(newLimit: Int) {
         viewModelScope.launch {
-            val result = weeklyPlanRepo.update { it.copy(shortsDailyLimit = newLimit) }
-            if (PlanField.SHORTS_LIMIT in result.refused) {
+            val result = weeklyPlanRepo.updateEffective { it.copy(shortsDailyLimit = newLimit) }
+            if (result.refused.any { it == PlanField.SHORTS_LIMIT || it == PlanField.WEEKEND }) {
                 lockMessage.value = "Locked by your weekly plan — you can lower it, not raise it."
             }
         }

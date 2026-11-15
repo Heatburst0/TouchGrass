@@ -7,7 +7,7 @@ import org.junit.Test
 
 class WeeklyLockTest {
     private val utc = ZoneId.of("UTC")
-    private val lockedWindow = LockWindow(true, Instant.parse("2026-10-31T00:00:00Z"), null)
+    private val lockedWindow = LockWindow(true, Instant.parse("2026-10-31T00:00:00Z"))
     private val plan = WeeklyPlan(
         forceReadEnabled = true,
         forceReadEveryMin = 60,
@@ -45,16 +45,16 @@ class WeeklyLockTest {
     }
 
     @Test
-    fun `the ceiling is kept within its week and reset in a new one`() {
-        val weekEnd = lockedWindow.lockedUntil!!.toEpochMilli()
+    fun `the ceiling is kept for its manual lock and reset for a different lock`() {
+        val weekEnd = requireNotNull(lockedWindow.lockedUntil).toEpochMilli()
         val stored = plan.copy(shortsDailyLimit = 20)
         val current = plan.copy(shortsDailyLimit = 10)
         assertEquals(stored, WeeklyLock.ceilingFor(stored, weekEnd, current, lockedWindow))
-        val nextWeek = LockWindow(true, Instant.parse("2026-11-07T00:00:00Z"), null)
+        val nextWeek = LockWindow(true, Instant.parse("2026-11-07T00:00:00Z"))
         assertEquals(current, WeeklyLock.ceilingFor(stored, weekEnd, current, nextWeek))
         assertEquals(current, WeeklyLock.ceilingFor(null, null, current, lockedWindow))
         // Untrusted clock (no window end): never drop the stored ceiling.
-        val untrusted = LockWindow(true, null, null)
+        val untrusted = LockWindow(true, null)
         assertEquals(stored, WeeklyLock.ceilingFor(stored, weekEnd, current, untrusted))
     }
 
@@ -156,46 +156,54 @@ class WeeklyLockTest {
     }
 
     @Test
-    fun `Wednesday is locked until Saturday midnight`() {
-        assertEquals(
-            lockedWindow,
-            WeeklyLock.lockWindow(Instant.parse("2026-10-28T12:00:00Z"), utc)
-        )
+    fun `manual locks expire exactly at the boundary and never lock again on Monday`() {
+        val now = Instant.parse("2026-10-28T12:00:00Z")
+        assertFalse(WeeklyLock.lockWindow(now, utc, null).locked)
+        val until = WeeklyLock.lockUntil(now, utc, false)
+        assertEquals(lockedWindow.lockedUntil, until)
+        assertTrue(WeeklyLock.lockWindow(until.minusMillis(1), utc, until).locked)
+        assertFalse(WeeklyLock.lockWindow(until, utc, until).locked)
+        assertFalse(WeeklyLock.lockWindow(Instant.parse("2026-11-02T00:00:00Z"), utc, until).locked)
     }
 
     @Test
-    fun `Saturday and Sunday are unlocked until Monday midnight`() {
-        val expected = LockWindow(false, null, Instant.parse("2026-11-02T00:00:00Z"))
-        assertEquals(expected, WeeklyLock.lockWindow(Instant.parse("2026-10-31T00:00:00Z"), utc))
-        assertEquals(expected, WeeklyLock.lockWindow(Instant.parse("2026-11-01T23:59:59Z"), utc))
+    fun `weekend locks choose coming Saturday or immediate Monday`() {
+        for (now in listOf("2026-10-31T00:00:00Z", "2026-11-01T23:59:59Z")) {
+            val instant = Instant.parse(now)
+            assertEquals(Instant.parse("2026-11-07T00:00:00Z"), WeeklyLock.lockUntil(instant, utc, false))
+            assertEquals(Instant.parse("2026-11-02T00:00:00Z"), WeeklyLock.lockUntil(instant, utc, true))
+        }
+        assertEquals(Instant.parse("2026-11-09T00:00:00Z"),
+            WeeklyLock.lockUntil(Instant.parse("2026-11-02T00:00:00Z"), utc, true))
     }
 
     @Test
-    fun `Monday midnight is locked and Friday last minute remains locked`() {
-        assertEquals(lockedWindow, WeeklyLock.lockWindow(Instant.parse("2026-10-26T00:00:00Z"), utc))
-        assertEquals(lockedWindow, WeeklyLock.lockWindow(Instant.parse("2026-10-30T23:59:00Z"), utc))
-    }
-
-    @Test
-    fun `Kolkata and UTC have different local week boundaries`() {
+    fun `local lock boundaries respect commitment zone and daylight saving changes`() {
         val now = Instant.parse("2026-10-30T20:00:00Z")
-        assertTrue(WeeklyLock.lockWindow(now, utc).locked)
-        assertEquals(
-            LockWindow(false, null, Instant.parse("2026-11-01T18:30:00Z")),
-            WeeklyLock.lockWindow(now, ZoneId.of("Asia/Kolkata"))
-        )
-        assertEquals(
-            LockWindow(true, Instant.parse("2026-10-30T18:30:00Z"), null),
-            WeeklyLock.lockWindow(Instant.parse("2026-10-28T12:00:00Z"), ZoneId.of("Asia/Kolkata"))
-        )
+        assertEquals(Instant.parse("2026-10-31T00:00:00Z"), WeeklyLock.lockUntil(now, utc, false))
+        assertEquals(Instant.parse("2026-11-06T18:30:00Z"),
+            WeeklyLock.lockUntil(now, ZoneId.of("Asia/Kolkata"), false))
+        assertEquals(Instant.parse("2026-11-02T05:00:00Z"), WeeklyLock.lockUntil(
+            Instant.parse("2026-10-31T16:00:00Z"), ZoneId.of("America/New_York"), true))
     }
 
     @Test
-    fun `next Monday uses its local midnight offset after a daylight saving transition`() {
-        assertEquals(
-            LockWindow(false, null, Instant.parse("2026-11-02T05:00:00Z")),
-            WeeklyLock.lockWindow(Instant.parse("2026-10-31T16:00:00Z"), ZoneId.of("America/New_York"))
-        )
+    fun `an untrusted clock keeps an existing lock but never creates a new one`() {
+        val now = Instant.parse("2026-11-02T00:00:00Z")
+        val until = lockedWindow.lockedUntil
+        assertTrue(WeeklyLock.lockWindow(now, utc, until, false).locked)
+        assertFalse(WeeklyLock.lockWindow(now, utc, until, true).locked)
+        assertFalse(WeeklyLock.lockWindow(now, utc, null, false).locked)
+    }
+
+    @Test
+    fun `paid unlocks survive extension but expire with the manual lock`() {
+        val request = UnlockRequest(PlanField.SHORTS_LIMIT, Instant.parse("2026-10-28T12:00:00Z").toEpochMilli())
+        assertTrue(WeeklyLock.unlockLive(request, lockedWindow))
+        val until = WeeklyLock.lockUntil(requireNotNull(lockedWindow.lockedUntil), utc, true)
+        val extended = WeeklyLock.lockWindow(Instant.parse("2026-11-01T12:00:00Z"), utc, until)
+        assertTrue(WeeklyLock.unlockLive(request, extended))
+        assertFalse(WeeklyLock.unlockLive(request, WeeklyLock.lockWindow(until, utc, until)))
     }
 
     @Test
@@ -211,7 +219,7 @@ class WeeklyLockTest {
     @Test
     fun `unlocked window saves the proposal as is`() {
         val proposed = looserPlan()
-        val window = LockWindow(false, null, Instant.parse("2026-11-02T00:00:00Z"))
+        val window = LockWindow(false, null)
         assertSame(proposed, WeeklyLock.applyChange(plan, proposed, window, emptySet()))
     }
 
@@ -248,6 +256,7 @@ class WeeklyLockTest {
                 PlanField.WEEKLY_PAGES -> plan.copy(weeklyReadingPages = 0)
                 PlanField.ACCESSIBILITY_PENALTY -> plan.copy(accessibilityPenaltyEnabled = false)
                 PlanField.FOCUS_QUOTAS -> plan.copy(focusQuotaMinutes = emptyMap())
+                PlanField.WEEKEND -> plan
             }
             // Keep the interval equal when testing the enabled-field unlock in isolation.
             val candidate = if (field == PlanField.FORCE_READ_ENABLED) {
@@ -263,6 +272,67 @@ class WeeklyLockTest {
     fun `rejected disable cannot also relax the interval of force read that stays enabled`() {
         val proposed = plan.copy(forceReadEnabled = false, forceReadEveryMin = 120)
         assertEquals(plan, WeeklyLock.applyChange(plan, proposed, lockedWindow, emptySet()))
+    }
+
+    @Test
+    fun `weekend overrides apply only at local Saturday and Sunday boundaries`() {
+        val zone = ZoneId.of("Asia/Kolkata")
+        val overridden = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 35, forceReadEnabled = false))
+        val saturday = Instant.parse("2026-10-30T18:30:00Z")
+        val monday = Instant.parse("2026-11-01T18:30:00Z")
+        assertEquals(plan, overridden.effective(saturday.minusMillis(1), zone))
+        assertEquals(35, overridden.effective(saturday, zone).shortsDailyLimit)
+        assertFalse(overridden.effective(monday.minusMillis(1), zone).forceReadEnabled)
+        assertEquals(plan.forceReadEveryMin, overridden.effective(saturday, zone).forceReadEveryMin)
+        assertEquals(plan, overridden.effective(monday, zone))
+        assertEquals(plan, plan.effective(saturday, zone))
+    }
+
+    @Test
+    fun `weekend edits are free for Saturday expiry and bounded for Monday expiry`() {
+        val ceiling = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 30))
+        val proposed = ceiling.copy(weekend = WeekendOverrides(shortsDailyLimit = 40))
+        assertEquals(proposed, WeeklyLock.applyChange(ceiling, proposed, lockedWindow, emptySet()))
+        val through = lockedWindow.copy(coversWeekend = true)
+        assertEquals(setOf(PlanField.WEEKEND), WeeklyLock.looseningFields(ceiling, proposed, true))
+        assertEquals(30, WeeklyLock.applyChange(ceiling, proposed, through, emptySet()).weekendPlan().shortsDailyLimit)
+        val tighter = proposed.copy(weekend = WeekendOverrides(shortsDailyLimit = 10))
+        assertEquals(tighter, WeeklyLock.applyChange(ceiling, tighter, through, emptySet()))
+        assertEquals(ceiling, WeeklyLock.applyChange(ceiling, ceiling, through, emptySet()))
+        assertEquals(proposed, WeeklyLock.applyChange(ceiling, proposed, through, setOf(PlanField.WEEKEND)))
+    }
+
+    @Test
+    fun `removing an override or loosening an inherited weekday value cannot bypass weekend ceiling`() {
+        val ceiling = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 10, forceReadEnabled = true))
+        val proposed = plan.copy(forceReadEnabled = false, shortsDailyLimit = 40)
+        val through = lockedWindow.copy(coversWeekend = true)
+        val saved = WeeklyLock.applyChange(ceiling, proposed, through, setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED))
+        assertEquals(40, saved.shortsDailyLimit)
+        assertFalse(saved.forceReadEnabled)
+        assertEquals(10, saved.weekendPlan().shortsDailyLimit)
+        assertTrue(saved.weekendPlan().forceReadEnabled)
+        val widened = WeeklyLock.widen(ceiling, saved, setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED), true)
+        assertEquals(10, widened.weekendPlan().shortsDailyLimit)
+        assertTrue(widened.weekendPlan().forceReadEnabled)
+    }
+
+    @Test
+    fun `weekend unlock cannot widen weekday ceiling`() {
+        val saved = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 45))
+        val widened = WeeklyLock.widen(plan, saved, setOf(PlanField.WEEKEND), true)
+        assertEquals(20, widened.shortsDailyLimit)
+        assertEquals(45, widened.weekendPlan().shortsDailyLimit)
+    }
+
+    @Test
+    fun `rejected weekend force read disable cannot relax its interval`() {
+        val proposed = plan.copy(weekend = WeekendOverrides(forceReadEnabled = false, forceReadEveryMin = 180))
+        val through = lockedWindow.copy(coversWeekend = true)
+        assertEquals(setOf(PlanField.WEEKEND), WeeklyLock.looseningFields(plan, proposed, true))
+        val saved = WeeklyLock.applyChange(plan, proposed, through, emptySet()).weekendPlan()
+        assertTrue(saved.forceReadEnabled)
+        assertEquals(60, saved.forceReadEveryMin)
     }
 
     private fun assertLoosens(field: PlanField, proposed: WeeklyPlan) {

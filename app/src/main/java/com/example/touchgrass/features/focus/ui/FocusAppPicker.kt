@@ -80,7 +80,7 @@ internal fun AppPickerDialog(
             if (lockedPackages.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "🔒 Your weekly plan is locked — you can add apps, but 🔒 ones stay until the weekend.",
+                    "🔒 Your weekly plan is locked — you can add apps, but 🔒 ones stay until the lock ends.",
                     color = AmberWarn, fontSize = 11.sp, lineHeight = 14.sp
                 )
             }

@@ -1,24 +1,17 @@
 package com.example.touchgrass.features.weeklyplan
 
-import com.example.touchgrass.core.goals.retiring
-import com.example.touchgrass.core.goals.scheduleTarget
-import com.example.touchgrass.core.goals.cancelRetire
-import com.example.touchgrass.core.goals.scheduleRetire
-import com.example.touchgrass.features.worktargets.WorkTargetsRepository
-import com.example.touchgrass.features.worktargets.AppTimeVerifier
 import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.data.db.GoalDao
-import com.example.touchgrass.core.discipline.LockWindow
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.discipline.UnlockRequest
 import com.example.touchgrass.core.discipline.WeeklyLock
 import com.example.touchgrass.core.discipline.WeeklyPlan
-import com.example.touchgrass.core.goals.GoalType
-import com.example.touchgrass.core.goals.Recurrence
-import com.example.touchgrass.core.goals.newPledgeGoal
+import com.example.touchgrass.core.discipline.effective
+import com.example.touchgrass.core.discipline.weekendPlan
+import com.example.touchgrass.core.discipline.asWeekendOverrides
 import com.example.touchgrass.core.manager.ShortsTrackerManager
 import com.example.touchgrass.core.remote.AuthRepository
 import com.example.touchgrass.core.rewards.RewardsManager
@@ -41,7 +34,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import timber.log.Timber
@@ -50,24 +42,6 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
-
-/** What the UI needs: the plan, whether it's committed, the lock, and unlock requests. */
-data class WeeklyPlanState(
-    val committed: Boolean,
-    val plan: WeeklyPlan,
-    val window: LockWindow,
-    val pendingUnlocks: Map<PlanField, Long>, // field -> when the paid unlock becomes ready
-    val readyUnlocks: Set<PlanField>,
-    val asOfMs: Long, // trusted "now" these values were computed at (for countdowns)
-    /** This week's bound: while locked, settings move freely between it and stricter. */
-    val ceiling: WeeklyPlan = plan
-) {
-    /** The lock is only real once the user has committed a plan. */
-    val locked: Boolean get() = committed && window.locked
-}
-
-/** Result of a change: what was saved, and which requested loosenings were refused. */
-data class PlanUpdate(val saved: WeeklyPlan, val refused: Set<PlanField>)
 
 /**
  * The single gate for every weekly-lockable setting (force read, Shorts limit, blocked
@@ -89,10 +63,11 @@ class WeeklyPlanRepository @Inject constructor(
     private val shorts: ShortsTrackerManager,
     private val goalDao: GoalDao,
     private val rewards: RewardsManager,
-    private val workTargets: WorkTargetsRepository,
+    private val goals: WeeklyPlanGoals,
     @ApplicationScope private val scope: CoroutineScope
 ) {
     private val lock = Mutex()
+    private var appliedWeekend: Boolean? = null
 
     /** Nothing may read or write the plan before the cached one is loaded (it'd clobber it). */
     private val loaded = CompletableDeferred<Unit>()
@@ -109,9 +84,10 @@ class WeeklyPlanRepository @Inject constructor(
             lock.withLock {
                 snapshot = loadCache() ?: Snapshot(false, draftFromSettings(), emptyList(), null)
                 publish()
+                applyToSettings(snapshot.plan)
             }
             loaded.complete(Unit)
-            // Repository-owned clock: crosses Mon/Sat boundaries, expires unlocks and
+            // Repository-owned clock: expires locks, switches day rules and
             // retries unpushed changes even when no weekly-plan screen is open.
             while (true) {
                 delay(TICK_MS)
@@ -137,7 +113,7 @@ class WeeklyPlanRepository @Inject constructor(
     fun currentState(): WeeklyPlanState = stateOf(snapshot)
 
     /**
-     * Apply [transform] to the plan. Unlocked (weekend, or nothing committed yet): saved
+     * Apply [transform] to the plan. Unlocked: saved
      * as-is. Locked: only same-or-stricter fields are applied, plus fields whose paid
      * unlock is ready (each ready unlock is used up by the loosening it allows).
      */
@@ -145,21 +121,19 @@ class WeeklyPlanRepository @Inject constructor(
         val current = snapshot.plan
         val proposed = transform(current)
         val st = stateOf(snapshot)
-        val window = if (snapshot.committed) st.window else LockWindow(locked = false, lockedUntil = null, nextLockAt = null)
-        // Judged against the week's ceiling, not the last edit: tightening is reversible
-        // back up to what was committed, never past it.
+        val window = st.window
+        // Tightening is reversible up to the bound pinned when the lock was taken.
         val ceiling = st.ceiling
-        val loosening = if (window.locked) WeeklyLock.looseningFields(ceiling, proposed) else emptySet()
+        val loosening = if (window.locked) WeeklyLock.looseningFields(ceiling, proposed, window.coversWeekend) else emptySet()
         val saved = WeeklyLock.applyChange(ceiling, proposed, window, st.readyUnlocks)
         val usedUnlocks = loosening intersect st.readyUnlocks
-        // Pin the ceiling to this window here too: if the first event of a new week is an
-        // edit, the next state must not mistake the edited plan for the ceiling.
+        // Keep the original bound when a paid unlock widens selected fields.
         val pinned = if (window.locked) {
-            if (usedUnlocks.isEmpty()) ceiling else WeeklyLock.widen(ceiling, saved, usedUnlocks)
+            if (usedUnlocks.isEmpty()) ceiling else WeeklyLock.widen(ceiling, saved, usedUnlocks, window.coversWeekend)
         } else null
         snapshot = snapshot.copy(
             plan = saved,
-            unlocks = snapshot.unlocks.filterNot { it.field in usedUnlocks },
+            unlocks = snapshot.unlocks.filter { unlockLive(it, st) && it.field !in usedUnlocks },
             ceiling = pinned,
             ceilingWeekEndMs = if (pinned == null) null else window.lockedUntil?.toEpochMilli() ?: snapshot.ceilingWeekEndMs
         )
@@ -167,10 +141,36 @@ class WeeklyPlanRepository @Inject constructor(
         PlanUpdate(saved, refused = loosening - st.readyUnlocks)
     }
 
-    /** Commit the current plan: from now on it's locked Mon–Fri (tighten-only). */
-    suspend fun commit() = locked {
-        snapshot = snapshot.copy(committed = true, zoneId = ZoneId.systemDefault().id, ownerId = auth.currentUserId())
+    /** Pin the plan to a manual lock; there is no automatic re-lock. */
+    suspend fun lockPlan(throughWeekend: Boolean) = locked {
+        publish()
+        if (stateOf(snapshot).locked) return@locked
+        val zone = ZoneId.systemDefault()
+        val until = WeeklyLock.lockUntil(Instant.ofEpochMilli(trustedNow()), zone, throughWeekend).toEpochMilli()
+        snapshot = snapshot.copy(
+            committed = true, zoneId = zone.id, ownerId = auth.currentUserId(),
+            lockedUntilMs = until, ceiling = snapshot.plan, ceilingWeekEndMs = until, unlocks = emptyList()
+        )
         persistAndApply()
+    }
+
+    suspend fun extendThroughWeekend() = locked {
+        val st = stateOf(snapshot)
+        if (!st.locked || st.window.coversWeekend) return@locked
+        val oldUntil = st.window.lockedUntil ?: return@locked
+        val until = WeeklyLock.lockUntil(oldUntil, st.zone, true).toEpochMilli()
+        snapshot = snapshot.copy(
+            lockedUntilMs = until, ceilingWeekEndMs = until,
+            ceiling = st.ceiling.copy(weekend = snapshot.plan.weekendPlan().asWeekendOverrides())
+        )
+        persistAndApply()
+    }
+
+    /** Feature controls edit today's rules, leaving the other day type alone. */
+    suspend fun updateEffective(transform: (WeeklyPlan) -> WeeklyPlan): PlanUpdate = update { plan ->
+        val st = stateOf(snapshot)
+        if (st.weekendToday) plan.copy(weekend = transform(st.effectivePlan).asWeekendOverrides())
+        else transform(plan)
     }
 
     /**
@@ -178,8 +178,9 @@ class WeeklyPlanRepository @Inject constructor(
      * if not locked, already requested, or the balance can't cover it (debt blocks it).
      */
     suspend fun requestUnlock(field: PlanField): Boolean = locked {
+        publish()
         val st = stateOf(snapshot)
-        if (!st.locked || snapshot.unlocks.any { it.field == field }) return@locked false
+        if (!st.fieldLocked(field) || !clockTrusted(snapshot) || snapshot.unlocks.any { it.field == field }) return@locked false
         if (!rewards.spend(WeeklyLock.UNLOCK_COST_POINTS, "weekly_unlock:$field")) return@locked false
         snapshot = snapshot.copy(unlocks = snapshot.unlocks + UnlockRequest(field, trustedNow()))
         persistAndApply()
@@ -211,18 +212,17 @@ class WeeklyPlanRepository @Inject constructor(
     private suspend fun publish() {
         val before = snapshot
         val st = stateOf(snapshot)
-        // Unlocks belong to the lock window they were bought in: drop them at the weekend
-        // and drop any from an earlier week (the app may not have run over the weekend).
+        // Paid unlocks expire with their manual lock.
         snapshot = snapshot.copy(unlocks = snapshot.unlocks.filter { unlockLive(it, st) })
         // The commitment zone can only change while unlocked, so hopping timezones
         // mid-week can't fake a weekend.
         if (!st.locked && snapshot.zoneId != ZoneId.systemDefault().id) {
             snapshot = snapshot.copy(zoneId = ZoneId.systemDefault().id)
         }
-        // Pin the week's ceiling when a lock window starts (or at commit); drop it when unlocked.
+        // Keep the ceiling for this manual lock; drop it when the lock ends.
         val weekEnd = st.window.lockedUntil?.toEpochMilli()
         snapshot = when {
-            !st.locked -> snapshot.copy(ceiling = null, ceilingWeekEndMs = null)
+            !st.locked -> snapshot.copy(lockedUntilMs = null, ceiling = null, ceilingWeekEndMs = null)
             weekEnd != null && snapshot.ceilingWeekEndMs != weekEnd ->
                 snapshot.copy(ceiling = st.ceiling, ceilingWeekEndMs = weekEnd)
             else -> snapshot
@@ -233,6 +233,7 @@ class WeeklyPlanRepository @Inject constructor(
 
     private suspend fun tick() {
         publish()
+        if (appliedWeekend != stateOf(snapshot).weekendToday) applyToSettings(snapshot.plan)
         if (snapshot.pendingPush && pushToServer(snapshot)) {
             snapshot = snapshot.copy(pendingPush = false)
             saveCache(snapshot)
@@ -242,25 +243,23 @@ class WeeklyPlanRepository @Inject constructor(
     }
 
     private fun unlockLive(u: UnlockRequest, st: WeeklyPlanState): Boolean {
-        val until = st.window.lockedUntil?.toEpochMilli() ?: return false
-        return st.window.locked && u.requestedAtMs >= until - LOCK_SPAN_MS && u.requestedAtMs < until
+        return WeeklyLock.unlockLive(u, st.window)
     }
 
     private fun stateOf(s: Snapshot): WeeklyPlanState {
-        val now = trustedNow(s)
-        val zone = s.zoneId?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
-        var window = WeeklyLock.lockWindow(Instant.ofEpochMilli(now), zone)
-        // After a reboot the server anchor is gone and the phone clock can't be trusted
-        // to announce the weekend: keep a committed plan locked until the next sync.
-        if (s.committed && !window.locked && !clockTrusted(s)) {
-            window = LockWindow(locked = true, lockedUntil = null, nextLockAt = null)
-        }
+        // After reboot, don't switch to editable weekend rules using an untrusted date.
+        val now = if (s.lockedUntilMs != null && !clockTrusted(s)) s.anchor?.serverMs ?: trustedNow(s)
+        else trustedNow(s)
+        val commitmentZone = s.zoneId?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
+        val until = s.lockedUntilMs?.let(Instant::ofEpochMilli)
+        val window = WeeklyLock.lockWindow(Instant.ofEpochMilli(now), commitmentZone, until, clockTrusted(s))
+        val zone = if (window.locked) commitmentZone else ZoneId.systemDefault()
         val ceiling = WeeklyLock.ceilingFor(s.ceiling, s.ceilingWeekEndMs, s.plan, window)
-        val base = WeeklyPlanState(s.committed, s.plan, window, emptyMap(), emptySet(), now, ceiling)
+        val base = WeeklyPlanState(s.committed, s.plan, window, emptyMap(), emptySet(), now, ceiling, zone)
         val live = s.unlocks.filter { unlockLive(it, base) }
         return base.copy(
             pendingUnlocks = live.associate { it.field to WeeklyLock.unlockReadyAt(it) },
-            readyUnlocks = live.filter { WeeklyLock.isUnlockReady(it, now) }.map { it.field }.toSet()
+            readyUnlocks = live.filter { clockTrusted(s) && WeeklyLock.isUnlockReady(it, now) }.map { it.field }.toSet()
         )
     }
 
@@ -276,78 +275,17 @@ class WeeklyPlanRepository @Inject constructor(
         !auth.isConfigured || s.anchor?.boot == bootCount()
 
     /** Write the effective plan into the settings the enforcement code already reads. */
-    private suspend fun applyToSettings(plan: WeeklyPlan) {
+    private suspend fun applyToSettings(base: WeeklyPlan) {
+        val st = stateOf(snapshot)
+        val plan = base.effective(Instant.ofEpochMilli(st.asOfMs), st.zone)
         shorts.updateShortsLimit(plan.shortsDailyLimit)
         settings.setReadingGateEnabled(plan.forceReadEnabled)
         if (!plan.forceReadEnabled) settings.setReadingGatePending(false)
         settings.setNudgeIntervalMinutes(plan.forceReadEveryMin)
         settings.setFocusBlockedPackages(plan.blockedPackages)
-        syncReadingGoal(plan.weeklyReadingPages)
-        syncQuotaGoals(plan.focusQuotaMinutes)
-    }
-
-    /** One recurring weekly APP_TIME goal per quota (keyed by work-target id). */
-    private suspend fun syncQuotaGoals(quotas: Map<String, Int>) {
-        val labels = workTargets.targets.value.associate { it.id to it.label }
-        val existing = goalDao.observeAll().first()
-            .filter { it.active && it.type == GoalType.APP_TIME.name }
-            .associateBy { JSONObject(it.configJson).optString(AppTimeVerifier.CONFIG_TARGET_ID) }
-        // Removing or changing a quota takes effect when the week closes, so it can't
-        // dodge this week's penalty or earn this week's reward a second time.
-        existing.forEach { (id, goal) ->
-            if ((quotas[id] ?: 0) <= 0 && !goal.retiring()) goalDao.upsert(goal.scheduleRetire())
-        }
-        quotas.filterValues { it > 0 }.forEach { (id, minutes) ->
-            val title = "Weekly quota: ${labels[id] ?: "work target"}"
-            val goal = existing[id]
-            when {
-                goal == null -> {
-                    val created = newPledgeGoal(
-                        goalType = GoalType.APP_TIME, category = "Focus", unit = "min",
-                        title = title, target = minutes, deadlineAt = 0,
-                        reward = quotaReward(minutes), penalty = QUOTA_PENALTY_SHORTS,
-                        now = System.currentTimeMillis(), recurrence = Recurrence.Weekly
-                    )
-                    goalDao.upsert(
-                        created.copy(
-                            configJson = JSONObject(created.configJson)
-                                .put(AppTimeVerifier.CONFIG_TARGET_ID, id).toString()
-                        )
-                    )
-                }
-                else -> {
-                    val updated = goal.cancelRetire().scheduleTarget(minutes)
-                        .copy(title = title, rewardPoints = quotaReward(goal.target)) // reward follows the target in force
-                    if (updated != goal) goalDao.upsert(updated)
-                }
-            }
-        }
-    }
-
-    /** 10 pts per committed hour, at least 20 and at most 200. */
-    private fun quotaReward(minutes: Int) = (minutes / 6).coerceIn(QUOTA_REWARD_MIN, QUOTA_REWARD_MAX)
-
-    /** Keep one recurring weekly READING goal in step with the plan's page target. */
-    private suspend fun syncReadingGoal(pages: Int) {
-        val existing = goalDao.observeAll().first()
-            .firstOrNull { it.active && JSONObject(it.configJson).optBoolean(PLAN_GOAL_MARKER) }
-        // Edits to a running week take effect when it closes (no dodging this week's stake).
-        when {
-            pages <= 0 -> existing?.let { goalDao.upsert(it.scheduleRetire()) }
-            existing == null -> {
-                val goal = newPledgeGoal(
-                    goalType = GoalType.READING, category = "Reading", unit = "pages",
-                    title = "Weekly plan: read $pages pages", target = pages, deadlineAt = 0,
-                    reward = READING_GOAL_REWARD, penalty = READING_GOAL_PENALTY_SHORTS,
-                    now = System.currentTimeMillis(), recurrence = Recurrence.Weekly
-                )
-                goalDao.upsert(goal.copy(configJson = JSONObject(goal.configJson).put(PLAN_GOAL_MARKER, true).toString()))
-            }
-            else -> {
-                val updated = existing.cancelRetire().scheduleTarget(pages)
-                if (updated != existing) goalDao.upsert(updated)
-            }
-        }
+        goals.syncReadingGoal(plan.weeklyReadingPages)
+        goals.syncQuotaGoals(plan.focusQuotaMinutes)
+        appliedWeekend = st.weekendToday
     }
 
     /** First run: describe what the user already has, so the draft plan changes nothing. */
@@ -385,7 +323,10 @@ class WeeklyPlanRepository @Inject constructor(
                     Snapshot(
                         remote.committed, remote.plan.toDomain(),
                         remote.unlock_requests.mapNotNull { runCatching { it.toDomain() }.getOrNull() }, anchor,
-                        zoneId = remote.timezone, ownerId = user
+                        zoneId = remote.timezone, ownerId = user,
+                        lockedUntilMs = remote.locked_until?.let { OffsetDateTime.parse(it).toInstant().toEpochMilli() },
+                        ceiling = remote.plan.lockCeiling?.toDomain(),
+                        ceilingWeekEndMs = remote.plan.lockCeilingUntilMs
                     )
                 } else {
                     // No row yet, or a local change never reached the server: keep local, push it.
@@ -410,10 +351,11 @@ class WeeklyPlanRepository @Inject constructor(
         return runCatching {
             supabase.from("weekly_plans").upsert(
                 RemoteWeeklyPlan(
-                    plan = s.plan.toDto(),
+                    plan = s.plan.toDto().copy(lockCeiling = s.ceiling?.toDto(), lockCeilingUntilMs = s.ceilingWeekEndMs),
                     committed = s.committed,
                     unlock_requests = s.unlocks.map { it.toDto() },
-                    timezone = s.zoneId
+                    timezone = s.zoneId,
+                    locked_until = s.lockedUntilMs?.let { Instant.ofEpochMilli(it).toString() }
                 )
             )
         }.onFailure {
@@ -437,95 +379,8 @@ class WeeklyPlanRepository @Inject constructor(
     private fun bootCount(): Int =
         Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
 
-    private data class Anchor(val serverMs: Long, val elapsedMs: Long, val boot: Int)
-
-    private data class Snapshot(
-        val committed: Boolean,
-        val plan: WeeklyPlan,
-        val unlocks: List<UnlockRequest>,
-        val anchor: Anchor?,
-        val pendingPush: Boolean = false,
-        val zoneId: String? = null,  // commitment timezone (changes only take effect when unlocked)
-        val ownerId: String? = null, // account the cached plan belongs to
-        val ceiling: WeeklyPlan? = null,       // this lock window's bound (see WeeklyLock.ceilingFor)
-        val ceilingWeekEndMs: Long? = null     // which window it belongs to
-    )
-
-    @Serializable
-    private data class PlanDto(
-        val forceReadEnabled: Boolean = false,
-        val forceReadEveryMin: Int = 60,
-        val shortsDailyLimit: Int = 20,
-        val blockedPackages: List<String> = emptyList(),
-        val weeklyReadingPages: Int = 0,
-        val accessibilityPenaltyEnabled: Boolean = true,
-        val focusQuotaMinutes: Map<String, Int> = emptyMap()
-    )
-
-    @Serializable
-    private data class UnlockDto(val field: String, val requestedAtMs: Long)
-
-    @Serializable
-    private data class AnchorDto(val serverMs: Long, val elapsedMs: Long, val boot: Int)
-
-    @Serializable
-    private data class CacheDto(
-        val committed: Boolean = false,
-        val plan: PlanDto = PlanDto(),
-        val unlocks: List<UnlockDto> = emptyList(),
-        val anchor: AnchorDto? = null,
-        val pendingPush: Boolean = false,
-        val zoneId: String? = null,
-        val ownerId: String? = null,
-        val ceiling: PlanDto? = null,
-        val ceilingWeekEndMs: Long? = null
-    )
-
-    /** weekly_plans row (user_id + updated_at are filled by the database). */
-    @Serializable
-    private data class RemoteWeeklyPlan(
-        val plan: PlanDto? = null,
-        val committed: Boolean = false,
-        val unlock_requests: List<UnlockDto> = emptyList(),
-        val timezone: String? = null
-    )
-
-    private fun WeeklyPlan.toDto() = PlanDto(
-        forceReadEnabled, forceReadEveryMin, shortsDailyLimit, blockedPackages.toList(),
-        weeklyReadingPages, accessibilityPenaltyEnabled, focusQuotaMinutes
-    )
-
-    private fun PlanDto.toDomain() = WeeklyPlan(
-        forceReadEnabled, forceReadEveryMin, shortsDailyLimit, blockedPackages.toSet(),
-        weeklyReadingPages, accessibilityPenaltyEnabled, focusQuotaMinutes
-    )
-
-    private fun UnlockRequest.toDto() = UnlockDto(field.name, requestedAtMs)
-
-    private fun UnlockDto.toDomain() = UnlockRequest(PlanField.valueOf(field), requestedAtMs)
-
-    private fun Snapshot.toCache() = CacheDto(
-        committed, plan.toDto(), unlocks.map { it.toDto() },
-        anchor?.let { AnchorDto(it.serverMs, it.elapsedMs, it.boot) },
-        pendingPush, zoneId, ownerId, ceiling?.toDto(), ceilingWeekEndMs
-    )
-
-    private fun CacheDto.toDomain() = Snapshot(
-        committed, plan.toDomain(),
-        unlocks.mapNotNull { runCatching { it.toDomain() }.getOrNull() },
-        anchor?.let { Anchor(it.serverMs, it.elapsedMs, it.boot) },
-        pendingPush, zoneId, ownerId, ceiling?.toDomain(), ceilingWeekEndMs
-    )
-
     companion object {
-        private const val PLAN_GOAL_MARKER = "weeklyPlan"
         private const val TICK_MS = 60_000L
-        private const val QUOTA_PENALTY_SHORTS = 5
-        private const val QUOTA_REWARD_MIN = 20
-        private const val QUOTA_REWARD_MAX = 200
-        private const val LOCK_SPAN_MS = 5 * 24 * 60 * 60_000L // Mon 00:00 -> Sat 00:00
-        private const val READING_GOAL_REWARD = 50
-        private const val READING_GOAL_PENALTY_SHORTS = 5
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     }
 }
