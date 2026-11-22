@@ -2,7 +2,7 @@ package com.example.touchgrass.features.weeklyplan
 
 import com.example.touchgrass.core.data.db.GoalDao
 import com.example.touchgrass.core.goals.retiring
-import com.example.touchgrass.core.goals.scheduleTarget
+import com.example.touchgrass.core.goals.withTarget
 import com.example.touchgrass.core.goals.cancelRetire
 import com.example.touchgrass.core.goals.scheduleRetire
 import com.example.touchgrass.core.goals.GoalType
@@ -26,8 +26,7 @@ class WeeklyPlanGoals @Inject constructor(
         val existing = goalDao.observeAll().first()
             .filter { it.active && it.type == GoalType.APP_TIME.name }
             .associateBy { JSONObject(it.configJson).optString(AppTimeVerifier.CONFIG_TARGET_ID) }
-        // Removing or changing a quota takes effect when the week closes, so it can't
-        // dodge this week's penalty or earn this week's reward a second time.
+        // Removing or lowering a quota waits for the week to close to preserve its stake.
         existing.forEach { (id, goal) ->
             if ((quotas[id] ?: 0) <= 0 && !goal.retiring()) goalDao.upsert(goal.scheduleRetire())
         }
@@ -50,8 +49,8 @@ class WeeklyPlanGoals @Inject constructor(
                     )
                 }
                 else -> {
-                    val updated = goal.cancelRetire().scheduleTarget(minutes)
-                        .copy(title = title, rewardPoints = quotaReward(goal.target)) // reward follows the target in force
+                    val targeted = goal.cancelRetire().withTarget(minutes)
+                    val updated = targeted.copy(title = title, rewardPoints = quotaReward(targeted.target)) // reward follows the target in force
                     if (updated != goal) goalDao.upsert(updated)
                 }
             }
@@ -65,20 +64,21 @@ class WeeklyPlanGoals @Inject constructor(
     suspend fun syncReadingGoal(pages: Int) {
         val existing = goalDao.observeAll().first()
             .firstOrNull { it.active && JSONObject(it.configJson).optBoolean(PLAN_GOAL_MARKER) }
-        // Edits to a running week take effect when it closes (no dodging this week's stake).
+        // Lowering or removing waits for the week to close; unmet goals can tighten now.
         when {
             pages <= 0 -> existing?.let { goalDao.upsert(it.scheduleRetire()) }
             existing == null -> {
                 val goal = newPledgeGoal(
                     goalType = GoalType.READING, category = "Reading", unit = "pages",
-                    title = "Weekly plan: read $pages pages", target = pages, deadlineAt = 0,
+                    title = "Weekly plan: reading", target = pages, deadlineAt = 0,
                     reward = READING_GOAL_REWARD, penalty = READING_GOAL_PENALTY_SHORTS,
                     now = System.currentTimeMillis(), recurrence = Recurrence.Weekly
                 )
                 goalDao.upsert(goal.copy(configJson = JSONObject(goal.configJson).put(PLAN_GOAL_MARKER, true).toString()))
             }
             else -> {
-                val updated = existing.cancelRetire().scheduleTarget(pages)
+                val updated = existing.cancelRetire().withTarget(pages)
+                    .copy(title = "Weekly plan: reading")
                 if (updated != existing) goalDao.upsert(updated)
             }
         }

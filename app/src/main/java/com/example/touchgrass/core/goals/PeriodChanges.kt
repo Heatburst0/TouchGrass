@@ -6,7 +6,7 @@ import org.json.JSONObject
 /*
  * Changes to a recurring goal that wait for its current period to close. Editing a
  * weekly commitment mid-week (lowering it, removing and re-adding it) must not dodge
- * this week's penalty or earn this week's reward twice — so the edit is recorded now
+ * this week's penalty or earn this week's reward twice — so loosening is recorded now
  * and applied by GoalEngine when it rolls the period.
  */
 
@@ -24,6 +24,17 @@ fun GoalEntity.retiring(): Boolean = JSONObject(configJson).optBoolean(RETIRE_AT
 fun GoalEntity.scheduleTarget(next: Int): GoalEntity = withConfig {
     if (next == target) remove(NEXT_TARGET) else put(NEXT_TARGET, next)
 }
+
+/**
+ * Tightening an unmet commitment applies now; loosening waits for the period to close.
+ * A met period keeps its earned reward and completion, so raises wait too in that case.
+ */
+fun GoalEntity.withTarget(next: Int): GoalEntity =
+    if (next > target && !metThisPeriod()) {
+        copy(target = next).withConfig { remove(NEXT_TARGET) }
+    } else {
+        scheduleTarget(next)
+    }
 
 fun GoalEntity.scheduleRetire(): GoalEntity = withConfig { put(RETIRE_AT_PERIOD_END, true) }
 

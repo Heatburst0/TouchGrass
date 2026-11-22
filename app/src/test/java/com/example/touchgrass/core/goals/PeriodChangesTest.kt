@@ -16,6 +16,49 @@ class PeriodChangesTest {
     )
 
     @Test
+    fun `raising an unmet target applies immediately`() {
+        val original = goal(target = 1).copy(progress = 0)
+        val g = original.withTarget(6)
+        assertEquals(6, g.target)
+        assertNull(g.pendingTarget())
+        assertEquals(original.copy(target = 6), g)
+    }
+
+    @Test
+    fun `raising a met target waits for the period to close`() {
+        val original = goal(target = 1).copy(progress = 1).withRecurringState(streak = 1, best = 1, met = true)
+        val g = original.withTarget(6)
+        assertEquals(1, g.target)
+        assertEquals(6, g.pendingTarget())
+        assertEquals(original.stateJson, g.stateJson)
+        assertEquals(original.progress, g.progress)
+        val (unchanged, rewarded) = g.addRecurringProgress(5)
+        assertEquals(g, unchanged)
+        assertFalse(rewarded)
+        assertEquals(6, g.applyScheduledChanges()?.target)
+    }
+
+    @Test
+    fun `lowering a target waits for the period to close`() {
+        val g = goal().withTarget(150)
+        assertEquals(300, g.target)
+        assertEquals(150, g.pendingTarget())
+        assertEquals(120, g.progress)
+        val rolled = g.applyScheduledChanges()
+        assertEquals(150, rolled?.target)
+        assertNull(rolled?.pendingTarget())
+    }
+
+    @Test
+    fun `raising after a pending lower clears the pending lower`() {
+        val g = goal().withTarget(150).withTarget(600)
+        assertEquals(600, g.target)
+        assertNull(g.pendingTarget())
+        assertEquals(600, g.applyScheduledChanges()?.target)
+        assertTrue(g.configJson.contains("\"workTargetId\":\"t1\""))
+    }
+
+    @Test
     fun `a new target waits for the period to close`() {
         val g = goal().scheduleTarget(600)
         assertEquals(300, g.target)
