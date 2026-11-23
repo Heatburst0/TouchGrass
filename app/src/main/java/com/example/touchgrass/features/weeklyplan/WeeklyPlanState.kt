@@ -4,7 +4,7 @@ import com.example.touchgrass.core.discipline.LockWindow
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.discipline.WeeklyPlan
 import com.example.touchgrass.core.discipline.effective
-import com.example.touchgrass.core.discipline.isWeekend
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
 
@@ -22,10 +22,12 @@ data class WeeklyPlanState(
 ) {
     /** Only an active manual lock restricts edits. */
     val locked: Boolean get() = window.locked
-    val weekendToday: Boolean get() = isWeekend(Instant.ofEpochMilli(asOfMs), zone)
+    val today get() = Instant.ofEpochMilli(asOfMs).atZone(zone).toLocalDate()
     val effectivePlan: WeeklyPlan get() = plan.effective(Instant.ofEpochMilli(asOfMs), zone)
     val effectiveCeiling: WeeklyPlan get() = ceiling.effective(Instant.ofEpochMilli(asOfMs), zone)
-    fun fieldLocked(field: PlanField): Boolean = locked && (field != PlanField.WEEKEND || window.coversWeekend)
+    fun fieldLocked(field: PlanField, days: Set<DayOfWeek> = setOf(today.dayOfWeek)): Boolean = locked &&
+        (field in setOf(PlanField.WEEKLY_PAGES, PlanField.FOCUS_QUOTAS, PlanField.ACCESSIBILITY_PENALTY) ||
+            days.any { it in window.coveredDays })
 }
 
 /** Result of a change: what was saved, and which requested loosenings were refused. */

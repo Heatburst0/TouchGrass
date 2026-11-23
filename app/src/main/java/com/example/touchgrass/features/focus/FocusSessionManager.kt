@@ -85,7 +85,7 @@ class FocusSessionManager @Inject constructor(
         // While the weekly plan is locked, every session (manual or scheduled) blocks at least its apps.
         val plan = weeklyPlan.currentState()
         val config = if (plan.locked) {
-            requested.copy(blockedPackages = requested.blockedPackages + plan.plan.blockedPackages)
+            requested.copy(blockedPackages = requested.blockedPackages + plan.effectivePlan.blockedPackages)
         } else requested
         if (syncToLaptop) {
             activeSessions.broadcast(config.focusBlockMin, config.breakMin, config.cycles, blockSites)

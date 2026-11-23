@@ -86,7 +86,7 @@ fun ValueSlider(
     val allowed = SliderMath.allowed(track, lockedMin, lockedMax)
     // Draft while dragging; committed on release.
     var draft by remember(value) { mutableFloatStateOf(value.toFloat()) }
-    val shown = SliderMath.snap(draft, track, step, allowed)
+    val shown = SliderMath.snap(draft, track, step, track)
 
     Column(modifier.fillMaxWidth()) {
         Row(

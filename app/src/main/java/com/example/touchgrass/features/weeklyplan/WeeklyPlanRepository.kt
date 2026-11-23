@@ -10,8 +10,9 @@ import com.example.touchgrass.core.discipline.UnlockRequest
 import com.example.touchgrass.core.discipline.WeeklyLock
 import com.example.touchgrass.core.discipline.WeeklyPlan
 import com.example.touchgrass.core.discipline.effective
-import com.example.touchgrass.core.discipline.weekendPlan
-import com.example.touchgrass.core.discipline.asWeekendOverrides
+import com.example.touchgrass.core.discipline.forDay
+import com.example.touchgrass.core.discipline.asDayOverrides
+import com.example.touchgrass.core.discipline.editDays
 import com.example.touchgrass.core.manager.ShortsTrackerManager
 import com.example.touchgrass.core.remote.AuthRepository
 import com.example.touchgrass.core.rewards.RewardsManager
@@ -52,7 +53,7 @@ import javax.inject.Singleton
  *
  * Tamper resistance: the plan lives server-side (Supabase `weekly_plans`) so clearing
  * data restores it at sign-in; the lock is judged on SERVER time anchored to the
- * boot-relative clock, so changing the phone's clock can't fake the weekend.
+ * boot-relative clock, so changing the phone's clock can't bypass the lock.
  */
 @Singleton
 class WeeklyPlanRepository @Inject constructor(
@@ -67,7 +68,7 @@ class WeeklyPlanRepository @Inject constructor(
     @ApplicationScope private val scope: CoroutineScope
 ) {
     private val lock = Mutex()
-    private var appliedWeekend: Boolean? = null
+    private var appliedDate: java.time.LocalDate? = null
 
     /** Nothing may read or write the plan before the cached one is loaded (it'd clobber it). */
     private val loaded = CompletableDeferred<Unit>()
@@ -124,12 +125,12 @@ class WeeklyPlanRepository @Inject constructor(
         val window = st.window
         // Tightening is reversible up to the bound pinned when the lock was taken.
         val ceiling = st.ceiling
-        val loosening = if (window.locked) WeeklyLock.looseningFields(ceiling, proposed, window.coversWeekend) else emptySet()
+        val loosening = if (window.locked) WeeklyLock.looseningFields(ceiling, proposed, window.coveredDays) else emptySet()
         val saved = WeeklyLock.applyChange(ceiling, proposed, window, st.readyUnlocks)
         val usedUnlocks = loosening intersect st.readyUnlocks
         // Keep the original bound when a paid unlock widens selected fields.
         val pinned = if (window.locked) {
-            if (usedUnlocks.isEmpty()) ceiling else WeeklyLock.widen(ceiling, saved, usedUnlocks, window.coversWeekend)
+            if (usedUnlocks.isEmpty()) ceiling else WeeklyLock.widen(ceiling, saved, usedUnlocks, window.coveredDays)
         } else null
         snapshot = snapshot.copy(
             plan = saved,
@@ -161,16 +162,17 @@ class WeeklyPlanRepository @Inject constructor(
         val until = WeeklyLock.lockUntil(oldUntil, st.zone, true).toEpochMilli()
         snapshot = snapshot.copy(
             lockedUntilMs = until, ceilingWeekEndMs = until,
-            ceiling = st.ceiling.copy(weekend = snapshot.plan.weekendPlan().asWeekendOverrides())
+            ceiling = st.ceiling.copy(dayOverrides = st.ceiling.dayOverrides +
+                java.time.DayOfWeek.values().filter { it !in st.window.coveredDays }.associateWith {
+                    snapshot.plan.forDay(it).asDayOverrides()
+                })
         )
         persistAndApply()
     }
 
-    /** Feature controls edit today's rules, leaving the other day type alone. */
+    /** Feature controls edit today's daily rules and leave other days alone. */
     suspend fun updateEffective(transform: (WeeklyPlan) -> WeeklyPlan): PlanUpdate = update { plan ->
-        val st = stateOf(snapshot)
-        if (st.weekendToday) plan.copy(weekend = transform(st.effectivePlan).asWeekendOverrides())
-        else transform(plan)
+        plan.editDays(setOf(stateOf(snapshot).today.dayOfWeek), transform = transform)
     }
 
     /**
@@ -215,7 +217,7 @@ class WeeklyPlanRepository @Inject constructor(
         // Paid unlocks expire with their manual lock.
         snapshot = snapshot.copy(unlocks = snapshot.unlocks.filter { unlockLive(it, st) })
         // The commitment zone can only change while unlocked, so hopping timezones
-        // mid-week can't fake a weekend.
+        // mid-week can't switch daily rules.
         if (!st.locked && snapshot.zoneId != ZoneId.systemDefault().id) {
             snapshot = snapshot.copy(zoneId = ZoneId.systemDefault().id)
         }
@@ -233,7 +235,7 @@ class WeeklyPlanRepository @Inject constructor(
 
     private suspend fun tick() {
         publish()
-        if (appliedWeekend != stateOf(snapshot).weekendToday) applyToSettings(snapshot.plan)
+        if (appliedDate != stateOf(snapshot).today) applyToSettings(snapshot.plan)
         if (snapshot.pendingPush && pushToServer(snapshot)) {
             snapshot = snapshot.copy(pendingPush = false)
             saveCache(snapshot)
@@ -247,7 +249,7 @@ class WeeklyPlanRepository @Inject constructor(
     }
 
     private fun stateOf(s: Snapshot): WeeklyPlanState {
-        // After reboot, don't switch to editable weekend rules using an untrusted date.
+        // After reboot, don't switch to another day's rules using an untrusted date.
         val now = if (s.lockedUntilMs != null && !clockTrusted(s)) s.anchor?.serverMs ?: trustedNow(s)
         else trustedNow(s)
         val commitmentZone = s.zoneId?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
@@ -285,7 +287,7 @@ class WeeklyPlanRepository @Inject constructor(
         settings.setFocusBlockedPackages(plan.blockedPackages)
         goals.syncReadingGoal(plan.weeklyReadingPages)
         goals.syncQuotaGoals(plan.focusQuotaMinutes)
-        appliedWeekend = st.weekendToday
+        appliedDate = st.today
     }
 
     /** First run: describe what the user already has, so the draft plan changes nothing. */
@@ -322,7 +324,7 @@ class WeeklyPlanRepository @Inject constructor(
                     // Server wins: clearing data / reinstalling must not reset a committed lock.
                     Snapshot(
                         remote.committed, remote.plan.toDomain(),
-                        remote.unlock_requests.mapNotNull { runCatching { it.toDomain() }.getOrNull() }, anchor,
+                        remote.unlock_requests.flatMap { it.toDomain() }, anchor,
                         zoneId = remote.timezone, ownerId = user,
                         lockedUntilMs = remote.locked_until?.let { OffsetDateTime.parse(it).toInstant().toEpochMilli() },
                         ceiling = remote.plan.lockCeiling?.toDomain(),

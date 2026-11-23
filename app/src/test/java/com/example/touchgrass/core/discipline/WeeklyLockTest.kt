@@ -1,5 +1,6 @@
 package com.example.touchgrass.core.discipline
 
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
 import org.junit.Assert.*
@@ -256,7 +257,6 @@ class WeeklyLockTest {
                 PlanField.WEEKLY_PAGES -> plan.copy(weeklyReadingPages = 0)
                 PlanField.ACCESSIBILITY_PENALTY -> plan.copy(accessibilityPenaltyEnabled = false)
                 PlanField.FOCUS_QUOTAS -> plan.copy(focusQuotaMinutes = emptyMap())
-                PlanField.WEEKEND -> plan
             }
             // Keep the interval equal when testing the enabled-field unlock in isolation.
             val candidate = if (field == PlanField.FORCE_READ_ENABLED) {
@@ -275,64 +275,94 @@ class WeeklyLockTest {
     }
 
     @Test
-    fun `weekend overrides apply only at local Saturday and Sunday boundaries`() {
+    fun `effective rules switch at every local midnight and inherit unset fields`() {
         val zone = ZoneId.of("Asia/Kolkata")
-        val overridden = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 35, forceReadEnabled = false))
-        val saturday = Instant.parse("2026-10-30T18:30:00Z")
         val monday = Instant.parse("2026-11-01T18:30:00Z")
-        assertEquals(plan, overridden.effective(saturday.minusMillis(1), zone))
-        assertEquals(35, overridden.effective(saturday, zone).shortsDailyLimit)
-        assertFalse(overridden.effective(monday.minusMillis(1), zone).forceReadEnabled)
-        assertEquals(plan.forceReadEveryMin, overridden.effective(saturday, zone).forceReadEveryMin)
-        assertEquals(plan, overridden.effective(monday, zone))
-        assertEquals(plan, plan.effective(saturday, zone))
+        val days = DayOfWeek.values().associateWith { day ->
+            DayOverrides(shortsDailyLimit = day.value, blockedPackages = setOf(day.name))
+        }
+        val overridden = plan.copy(dayOverrides = days)
+        DayOfWeek.values().forEach { day ->
+            val start = monday.plusSeconds((day.value - 1) * 86400L)
+            val effective = overridden.effective(start, zone)
+            assertEquals(day.value, effective.shortsDailyLimit)
+            assertEquals(setOf(day.name), effective.blockedPackages)
+            assertEquals(plan.forceReadEveryMin, effective.forceReadEveryMin)
+            val previous = if (day == DayOfWeek.MONDAY) 7 else day.value - 1
+            assertEquals(previous, overridden.effective(start.minusMillis(1), zone).shortsDailyLimit)
+        }
     }
 
     @Test
-    fun `weekend edits are free for Saturday expiry and bounded for Monday expiry`() {
-        val ceiling = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 30))
-        val proposed = ceiling.copy(weekend = WeekendOverrides(shortsDailyLimit = 40))
-        assertEquals(proposed, WeeklyLock.applyChange(ceiling, proposed, lockedWindow, emptySet()))
-        val through = lockedWindow.copy(coversWeekend = true)
-        assertEquals(setOf(PlanField.WEEKEND), WeeklyLock.looseningFields(ceiling, proposed, true))
-        assertEquals(30, WeeklyLock.applyChange(ceiling, proposed, through, emptySet()).weekendPlan().shortsDailyLimit)
-        val tighter = proposed.copy(weekend = WeekendOverrides(shortsDailyLimit = 10))
-        assertEquals(tighter, WeeklyLock.applyChange(ceiling, tighter, through, emptySet()))
-        assertEquals(ceiling, WeeklyLock.applyChange(ceiling, ceiling, through, emptySet()))
-        assertEquals(proposed, WeeklyLock.applyChange(ceiling, proposed, through, setOf(PlanField.WEEKEND)))
+    fun `only future covered days are protected and Saturday expiry leaves weekend free`() {
+        val now = Instant.parse("2026-10-28T12:00:00Z")
+        val until = WeeklyLock.lockUntil(now, utc, false)
+        val window = WeeklyLock.lockWindow(now, utc, until)
+        assertEquals(setOf(DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY), window.coveredDays)
+        val proposed = plan.copy(shortsDailyLimit = 40, blockedPackages = emptySet())
+        val saved = WeeklyLock.applyChange(plan, proposed, window, emptySet())
+        DayOfWeek.values().forEach { day ->
+            assertEquals(if (day in window.coveredDays) 20 else 40, saved.forDay(day).shortsDailyLimit)
+            assertEquals(if (day in window.coveredDays) plan.blockedPackages else emptySet<String>(), saved.forDay(day).blockedPackages)
+        }
+        assertEquals(proposed.forDay(DayOfWeek.SUNDAY), saved.forDay(DayOfWeek.SUNDAY))
     }
 
     @Test
-    fun `removing an override or loosening an inherited weekday value cannot bypass weekend ceiling`() {
-        val ceiling = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 10, forceReadEnabled = true))
-        val proposed = plan.copy(forceReadEnabled = false, shortsDailyLimit = 40)
-        val through = lockedWindow.copy(coversWeekend = true)
-        val saved = WeeklyLock.applyChange(ceiling, proposed, through, setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED))
-        assertEquals(40, saved.shortsDailyLimit)
-        assertFalse(saved.forceReadEnabled)
-        assertEquals(10, saved.weekendPlan().shortsDailyLimit)
-        assertTrue(saved.weekendPlan().forceReadEnabled)
-        val widened = WeeklyLock.widen(ceiling, saved, setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED), true)
-        assertEquals(10, widened.weekendPlan().shortsDailyLimit)
-        assertTrue(widened.weekendPlan().forceReadEnabled)
+    fun `override removal and default edits cannot bypass individual daily ceilings`() {
+        val ceiling = plan.copy(dayOverrides = mapOf(
+            DayOfWeek.SATURDAY to DayOverrides(shortsDailyLimit = 10, forceReadEveryMin = 30),
+            DayOfWeek.SUNDAY to DayOverrides(shortsDailyLimit = 35, blockedPackages = setOf("reader"))
+        ))
+        val now = Instant.parse("2026-10-28T12:00:00Z")
+        val window = WeeklyLock.lockWindow(now, utc, WeeklyLock.lockUntil(now, utc, true))
+        val saved = WeeklyLock.applyChange(ceiling, plan.copy(shortsDailyLimit = 40, forceReadEnabled = false,
+            forceReadEveryMin = 180, blockedPackages = emptySet()), window, emptySet())
+        for (day in window.coveredDays) {
+            assertEquals(ceiling.forDay(day), saved.forDay(day))
+        }
+        assertFalse(DayOfWeek.MONDAY in window.coveredDays)
     }
 
     @Test
-    fun `weekend unlock cannot widen weekday ceiling`() {
-        val saved = plan.copy(weekend = WeekendOverrides(shortsDailyLimit = 45))
-        val widened = WeeklyLock.widen(plan, saved, setOf(PlanField.WEEKEND), true)
-        assertEquals(20, widened.shortsDailyLimit)
-        assertEquals(45, widened.weekendPlan().shortsDailyLimit)
+    fun `one setting unlock loosens all covered days and widens only that setting`() {
+        val ceiling = plan.copy(dayOverrides = mapOf(DayOfWeek.SATURDAY to DayOverrides(shortsDailyLimit = 10)))
+        val now = Instant.parse("2026-10-28T12:00:00Z")
+        val window = WeeklyLock.lockWindow(now, utc, WeeklyLock.lockUntil(now, utc, true))
+        val proposed = plan.copy(shortsDailyLimit = 45, blockedPackages = emptySet(),
+            dayOverrides = mapOf(DayOfWeek.SUNDAY to DayOverrides(shortsDailyLimit = 5)))
+        val saved = WeeklyLock.applyChange(ceiling, proposed, window, setOf(PlanField.SHORTS_LIMIT))
+        val widened = WeeklyLock.widen(ceiling, saved, setOf(PlanField.SHORTS_LIMIT), window.coveredDays)
+        for (day in window.coveredDays) {
+            assertEquals(if (day == DayOfWeek.SUNDAY) 5 else 45, saved.forDay(day).shortsDailyLimit)
+            assertEquals(if (day == DayOfWeek.SUNDAY) 20 else 45, widened.forDay(day).shortsDailyLimit)
+            assertEquals(ceiling.forDay(day).blockedPackages, widened.forDay(day).blockedPackages)
+            val tightened = saved.editDays(setOf(day), setOf(PlanField.SHORTS_LIMIT)) { it.copy(shortsDailyLimit = 5) }
+            assertEquals(5, WeeklyLock.applyChange(widened, tightened, window, emptySet()).forDay(day).shortsDailyLimit)
+            val backToCeiling = saved.editDays(setOf(day), setOf(PlanField.SHORTS_LIMIT)) {
+                it.copy(shortsDailyLimit = widened.forDay(day).shortsDailyLimit)
+            }
+            assertEquals(widened.forDay(day).shortsDailyLimit,
+                WeeklyLock.applyChange(widened, backToCeiling, window, emptySet()).forDay(day).shortsDailyLimit)
+        }
     }
 
     @Test
-    fun `rejected weekend force read disable cannot relax its interval`() {
-        val proposed = plan.copy(weekend = WeekendOverrides(forceReadEnabled = false, forceReadEveryMin = 180))
-        val through = lockedWindow.copy(coversWeekend = true)
-        assertEquals(setOf(PlanField.WEEKEND), WeeklyLock.looseningFields(plan, proposed, true))
-        val saved = WeeklyLock.applyChange(plan, proposed, through, emptySet()).weekendPlan()
-        assertTrue(saved.forceReadEnabled)
-        assertEquals(60, saved.forceReadEveryMin)
+    fun `selected day edits preserve other settings and every day edits replace only their field`() {
+        val original = plan.copy(dayOverrides = mapOf(
+            DayOfWeek.MONDAY to DayOverrides(shortsDailyLimit = 10),
+            DayOfWeek.SUNDAY to DayOverrides(shortsDailyLimit = 40, blockedPackages = setOf("weekend"))
+        ))
+        val all = DayOfWeek.values().toSet()
+        val saved = original.editDays(all, setOf(PlanField.SHORTS_LIMIT)) { it.copy(shortsDailyLimit = 10) }
+        assertEquals(10, saved.shortsDailyLimit)
+        for (day in all) assertEquals(10, saved.forDay(day).shortsDailyLimit)
+        assertEquals(setOf("weekend"), saved.forDay(DayOfWeek.SUNDAY).blockedPackages)
+        val one = saved.editDays(setOf(DayOfWeek.TUESDAY), setOf(PlanField.BLOCKED_APPS)) {
+            it.copy(blockedPackages = emptySet())
+        }
+        assertEquals(emptySet<String>(), one.forDay(DayOfWeek.TUESDAY).blockedPackages)
+        assertEquals(plan.blockedPackages, one.forDay(DayOfWeek.WEDNESDAY).blockedPackages)
     }
 
     private fun assertLoosens(field: PlanField, proposed: WeeklyPlan) {

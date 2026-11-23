@@ -87,7 +87,7 @@ class FocusViewModel @Inject constructor(
     fun blockSuggested(pkg: String) {
         viewModelScope.launch {
             // Adding a block is always allowed (it's stricter), even while locked.
-            weeklyPlanRepo.update { plan ->
+            weeklyPlanRepo.updateEffective { plan ->
                 plan.copy(blockedPackages = plan.blockedPackages.ifEmpty { ScreenTimeNudger.WATCHED_PACKAGES } + pkg)
             }
         }
@@ -152,10 +152,10 @@ class FocusViewModel @Inject constructor(
     fun clearToIdle() = manager.clearToIdle()
     fun settleIfComplete() = manager.settleIfComplete()
 
-    /** Goes through the weekly plan: adding apps always works; removing waits for the weekend. */
+    /** Goes through the weekly plan: adding apps always works; removing respects today's ceiling. */
     fun saveBlocked(packages: Set<String>) {
         viewModelScope.launch {
-            val result = weeklyPlanRepo.update { it.copy(blockedPackages = packages) }
+            val result = weeklyPlanRepo.updateEffective { it.copy(blockedPackages = packages) }
             if (PlanField.BLOCKED_APPS in result.refused) {
                 lockMessage.value = "Locked by your weekly plan — you can add apps, not remove them."
             }

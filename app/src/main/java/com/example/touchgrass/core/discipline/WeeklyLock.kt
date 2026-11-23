@@ -5,11 +5,12 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 
-/** Whether a manual lock is active and whether it protects weekend rules. */
+/** Whether a manual lock is active and which upcoming days it protects. */
 data class LockWindow(
     val locked: Boolean,
     val lockedUntil: Instant?,
-    val coversWeekend: Boolean = false
+    val coversWeekend: Boolean = false,
+    val coveredDays: Set<DayOfWeek> = DayOfWeek.values().toSet()
 )
 
 /** A paid request to relax one commitment after a cooling-off period. */
@@ -21,7 +22,15 @@ object WeeklyLock {
     const val UNLOCK_COOLDOWN_MS: Long = 24 * 60 * 60_000L
 
     /** Returns fields that reduce an existing commitment. */
-    fun looseningFields(locked: WeeklyPlan, proposed: WeeklyPlan, lockWeekend: Boolean = false): Set<PlanField> {
+    fun looseningFields(
+        locked: WeeklyPlan, proposed: WeeklyPlan,
+        days: Set<DayOfWeek> = DayOfWeek.values().toSet()
+    ): Set<PlanField> = scalarLoosening(locked, proposed).filter { it in weeklyFields }.toSet() +
+        days.flatMap { scalarLoosening(locked.forDay(it), proposed.forDay(it)).filter { field -> field !in weeklyFields } }
+
+    private val weeklyFields = setOf(PlanField.WEEKLY_PAGES, PlanField.ACCESSIBILITY_PENALTY, PlanField.FOCUS_QUOTAS)
+
+    private fun scalarLoosening(locked: WeeklyPlan, proposed: WeeklyPlan): Set<PlanField> {
         val fields = mutableSetOf<PlanField>()
         if (locked.forceReadEnabled && !proposed.forceReadEnabled) {
             fields.add(PlanField.FORCE_READ_ENABLED)
@@ -46,11 +55,6 @@ object WeeklyLock {
         ) {
             fields.add(PlanField.FOCUS_QUOTAS)
         }
-        if (lockWeekend &&
-            looseningFields(locked.weekendPlan(), proposed.weekendPlan(), false).any {
-                it in setOf(PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED, PlanField.FORCE_READ_INTERVAL)
-            }
-        ) fields.add(PlanField.WEEKEND)
         return fields.toSet()
     }
 
@@ -63,8 +67,14 @@ object WeeklyLock {
 
     fun lockWindow(now: Instant, zone: ZoneId, lockedUntil: Instant?, clockTrusted: Boolean = true): LockWindow {
         val active = lockedUntil != null && (!clockTrusted || now < lockedUntil)
-        return LockWindow(active, lockedUntil, coversWeekend =
-            lockedUntil?.atZone(zone)?.dayOfWeek == DayOfWeek.MONDAY)
+        val today = now.atZone(zone).toLocalDate()
+        val days = if (!active) emptySet() else if (!clockTrusted) DayOfWeek.values().toSet() else
+            (0L..6L).map { today.plusDays(it) }
+                .filter { date -> lockedUntil?.let { date.atStartOfDay(zone).toInstant() < it } == true }
+                .map { it.dayOfWeek }.toSet()
+        return LockWindow(active, lockedUntil,
+            coversWeekend = lockedUntil?.atZone(zone)?.dayOfWeek == DayOfWeek.MONDAY,
+            coveredDays = days)
     }
 
     /** Saturates at the last representable timestamp instead of overflowing. */
@@ -79,7 +89,7 @@ object WeeklyLock {
         nowMs >= unlockReadyAt(request)
 
     fun unlockLive(request: UnlockRequest, window: LockWindow): Boolean =
-        window.locked && (request.field != PlanField.WEEKEND || window.coversWeekend) &&
+        window.locked &&
             window.lockedUntil?.let { request.requestedAtMs < it.toEpochMilli() } == true
 
     /** The ceiling belongs to one manual lock, identified by its expiry. */
@@ -99,21 +109,26 @@ object WeeklyLock {
     }
 
     /** A paid unlock used on [fields] raises the ceiling for those fields to what was [saved]. */
-    fun widen(ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>, lockWeekend: Boolean = false): WeeklyPlan {
+    fun widen(
+        ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>,
+        days: Set<DayOfWeek> = DayOfWeek.values().toSet()
+    ): WeeklyPlan = widenScalar(ceiling, saved, fields).copy(
+        dayOverrides = ceiling.dayOverrides + days.associateWith {
+            widenScalar(ceiling.forDay(it), saved.forDay(it), fields).asDayOverrides()
+        }
+    )
+
+    private fun widenScalar(ceiling: WeeklyPlan, saved: WeeklyPlan, fields: Set<PlanField>): WeeklyPlan {
         var c = ceiling
-        if (PlanField.FORCE_READ_ENABLED in fields) c = c.copy(forceReadEnabled = saved.forceReadEnabled)
-        if (PlanField.FORCE_READ_INTERVAL in fields) c = c.copy(forceReadEveryMin = saved.forceReadEveryMin)
-        if (PlanField.SHORTS_LIMIT in fields) c = c.copy(shortsDailyLimit = saved.shortsDailyLimit)
-        if (PlanField.BLOCKED_APPS in fields) c = c.copy(blockedPackages = saved.blockedPackages)
+        if (PlanField.FORCE_READ_ENABLED in fields) c = c.copy(forceReadEnabled = ceiling.forceReadEnabled && saved.forceReadEnabled)
+        if (PlanField.FORCE_READ_INTERVAL in fields) c = c.copy(forceReadEveryMin = maxOf(ceiling.forceReadEveryMin, saved.forceReadEveryMin))
+        if (PlanField.SHORTS_LIMIT in fields) c = c.copy(shortsDailyLimit = maxOf(ceiling.shortsDailyLimit, saved.shortsDailyLimit))
+        if (PlanField.BLOCKED_APPS in fields) c = c.copy(blockedPackages = ceiling.blockedPackages intersect saved.blockedPackages)
         if (PlanField.WEEKLY_PAGES in fields) c = c.copy(weeklyReadingPages = saved.weeklyReadingPages)
         if (PlanField.ACCESSIBILITY_PENALTY in fields) {
             c = c.copy(accessibilityPenaltyEnabled = saved.accessibilityPenaltyEnabled)
         }
         if (PlanField.FOCUS_QUOTAS in fields) c = c.copy(focusQuotaMinutes = saved.focusQuotaMinutes)
-        if (lockWeekend) {
-            c = c.copy(weekend = (if (PlanField.WEEKEND in fields) saved else ceiling)
-                .weekendPlan().asWeekendOverrides())
-        }
         return c
     }
 
@@ -124,7 +139,20 @@ object WeeklyLock {
         readyUnlocks: Set<PlanField>
     ): WeeklyPlan {
         if (!window.locked) return proposed
-        val loosening = looseningFields(locked, proposed, window.coversWeekend)
+        var saved = applyScalar(locked, proposed, readyUnlocks)
+        for (day in DayOfWeek.values()) {
+            val effective = if (day in window.coveredDays) {
+                applyScalar(locked.forDay(day), proposed.forDay(day), readyUnlocks)
+            } else proposed.forDay(day)
+            if (effective.asDayOverrides() != saved.forDay(day).asDayOverrides()) {
+                saved = saved.copy(dayOverrides = saved.dayOverrides + (day to effective.asDayOverrides()))
+            }
+        }
+        return saved
+    }
+
+    private fun applyScalar(locked: WeeklyPlan, proposed: WeeklyPlan, readyUnlocks: Set<PlanField>): WeeklyPlan {
+        val loosening = scalarLoosening(locked, proposed)
         fun allowed(field: PlanField): Boolean = field !in loosening || field in readyUnlocks
 
         val forceReadEnabled = if (allowed(PlanField.FORCE_READ_ENABLED)) {
@@ -132,7 +160,7 @@ object WeeklyLock {
         } else {
             locked.forceReadEnabled
         }
-        val intervalLoosens = PlanField.FORCE_READ_INTERVAL in looseningFields(
+        val intervalLoosens = PlanField.FORCE_READ_INTERVAL in scalarLoosening(
             locked,
             proposed.copy(forceReadEnabled = forceReadEnabled)
         )
@@ -152,15 +180,8 @@ object WeeklyLock {
                 locked.accessibilityPenaltyEnabled
             },
             focusQuotaMinutes = if (allowed(PlanField.FOCUS_QUOTAS)) proposed.focusQuotaMinutes else locked.focusQuotaMinutes,
-            weekend = proposed.weekend
+            dayOverrides = proposed.dayOverrides
         )
-        if (!window.coversWeekend) return saved
-        val weekend = applyChange(
-            locked.weekendPlan(), proposed.weekendPlan(), window.copy(coversWeekend = false),
-            if (PlanField.WEEKEND in readyUnlocks) setOf(
-                PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED, PlanField.FORCE_READ_INTERVAL
-            ) else emptySet()
-        )
-        return if (saved.weekendPlan().asWeekendOverrides() == weekend.asWeekendOverrides()) saved else saved.copy(weekend = weekend.asWeekendOverrides())
+        return saved
     }
 }

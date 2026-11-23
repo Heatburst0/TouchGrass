@@ -3,7 +3,8 @@ package com.example.touchgrass.features.weeklyplan
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.discipline.UnlockRequest
 import com.example.touchgrass.core.discipline.WeeklyPlan
-import com.example.touchgrass.core.discipline.WeekendOverrides
+import com.example.touchgrass.core.discipline.DayOverrides
+import java.time.DayOfWeek
 import kotlinx.serialization.Serializable
 
 internal data class Anchor(val serverMs: Long, val elapsedMs: Long, val boot: Int)
@@ -31,6 +32,7 @@ internal data class PlanDto(
     val accessibilityPenaltyEnabled: Boolean = true,
     val focusQuotaMinutes: Map<String, Int> = emptyMap(),
     val weekend: WeekendDto? = null,
+    val dayOverrides: Map<String, DayDto> = emptyMap(),
     val lockCeiling: PlanDto? = null,
     val lockCeilingUntilMs: Long? = null
 )
@@ -40,6 +42,14 @@ internal data class WeekendDto(
     val shortsDailyLimit: Int? = null,
     val forceReadEnabled: Boolean? = null,
     val forceReadEveryMin: Int? = null
+)
+
+@Serializable
+internal data class DayDto(
+    val shortsDailyLimit: Int? = null,
+    val forceReadEnabled: Boolean? = null,
+    val forceReadEveryMin: Int? = null,
+    val blockedPackages: List<String>? = null
 )
 
 @Serializable
@@ -75,18 +85,36 @@ internal data class RemoteWeeklyPlan(
 internal fun WeeklyPlan.toDto() = PlanDto(
     forceReadEnabled, forceReadEveryMin, shortsDailyLimit, blockedPackages.toList(),
     weeklyReadingPages, accessibilityPenaltyEnabled, focusQuotaMinutes,
-    weekend?.let { WeekendDto(it.shortsDailyLimit, it.forceReadEnabled, it.forceReadEveryMin) }
+    dayOverrides = dayOverrides.mapKeys { it.key.name }.mapValues { (_, day) ->
+        DayDto(day.shortsDailyLimit, day.forceReadEnabled, day.forceReadEveryMin, day.blockedPackages?.toList())
+    }
 )
 
-internal fun PlanDto.toDomain() = WeeklyPlan(
-    forceReadEnabled, forceReadEveryMin, shortsDailyLimit, blockedPackages.toSet(),
-    weeklyReadingPages, accessibilityPenaltyEnabled, focusQuotaMinutes,
-    weekend?.let { WeekendOverrides(it.shortsDailyLimit, it.forceReadEnabled, it.forceReadEveryMin) }
-)
+internal fun PlanDto.toDomain(): WeeklyPlan {
+    val legacy = weekend?.let {
+        val day = DayOverrides(it.shortsDailyLimit, it.forceReadEnabled, it.forceReadEveryMin)
+        mapOf(DayOfWeek.SATURDAY to day, DayOfWeek.SUNDAY to day)
+    } ?: emptyMap()
+    val days = dayOverrides.mapNotNull { (key, day) ->
+        runCatching { DayOfWeek.valueOf(key) }.getOrNull()?.let {
+            it to DayOverrides(day.shortsDailyLimit, day.forceReadEnabled, day.forceReadEveryMin, day.blockedPackages?.toSet())
+        }
+    }.toMap()
+    return WeeklyPlan(
+        forceReadEnabled, forceReadEveryMin, shortsDailyLimit, blockedPackages.toSet(),
+        weeklyReadingPages, accessibilityPenaltyEnabled, focusQuotaMinutes, legacy + days
+    )
+}
 
 internal fun UnlockRequest.toDto() = UnlockDto(field.name, requestedAtMs)
 
-internal fun UnlockDto.toDomain() = UnlockRequest(PlanField.valueOf(field), requestedAtMs)
+/** Honor an already paid legacy weekend request for its three original setting kinds. */
+internal fun UnlockDto.toDomain(): List<UnlockRequest> {
+    val fields = if (field == "WEEKEND") listOf(
+        PlanField.SHORTS_LIMIT, PlanField.FORCE_READ_ENABLED, PlanField.FORCE_READ_INTERVAL
+    ) else listOfNotNull(runCatching { PlanField.valueOf(field) }.getOrNull())
+    return fields.map { UnlockRequest(it, requestedAtMs) }
+}
 
 internal fun Snapshot.toCache() = CacheDto(
     committed, plan.toDto(), unlocks.map { it.toDto() },
@@ -96,7 +124,7 @@ internal fun Snapshot.toCache() = CacheDto(
 
 internal fun CacheDto.toDomain() = Snapshot(
     committed, plan.toDomain(),
-    unlocks.mapNotNull { runCatching { it.toDomain() }.getOrNull() },
+    unlocks.flatMap { it.toDomain() },
     anchor?.let { Anchor(it.serverMs, it.elapsedMs, it.boot) },
     pendingPush, zoneId, ownerId, ceiling?.toDomain(), ceilingWeekEndMs, lockedUntilMs
 )

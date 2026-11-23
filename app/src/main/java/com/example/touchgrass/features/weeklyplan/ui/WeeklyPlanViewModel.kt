@@ -5,6 +5,10 @@ import androidx.lifecycle.viewModelScope
 import com.example.touchgrass.core.discipline.PlanField
 import com.example.touchgrass.core.discipline.WeeklyLock
 import com.example.touchgrass.core.discipline.WeeklyPlan
+import com.example.touchgrass.core.discipline.editDays
+import com.example.touchgrass.core.discipline.forDay
+import com.example.touchgrass.core.discipline.asDayOverrides
+import java.time.DayOfWeek
 import com.example.touchgrass.core.rewards.RewardsManager
 import com.example.touchgrass.features.focus.AppInfo
 import com.example.touchgrass.features.focus.InstalledApps
@@ -44,6 +48,22 @@ class WeeklyPlanViewModel @Inject constructor(
             if (field in repo.update(transform).refused) {
                 message.value = "Locked by your plan — request an unlock to loosen this."
             }
+        }
+    }
+
+    fun editDays(field: PlanField, days: Set<DayOfWeek>, transform: (WeeklyPlan) -> WeeklyPlan) {
+        edit(field) { it.editDays(days, setOf(field), transform) }
+    }
+
+    fun copyToWeekend() {
+        viewModelScope.launch {
+            val result = repo.update { plan ->
+                val rules = plan.forDay(DayOfWeek.MONDAY).asDayOverrides()
+                plan.copy(dayOverrides = plan.dayOverrides + mapOf(
+                    DayOfWeek.SATURDAY to rules, DayOfWeek.SUNDAY to rules
+                ))
+            }
+            if (result.refused.isNotEmpty()) message.value = "Some weekend rules are locked — request an unlock to loosen them."
         }
     }
 

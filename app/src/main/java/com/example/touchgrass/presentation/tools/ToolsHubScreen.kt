@@ -86,7 +86,7 @@ val PRODUCTIVITY_TOOLS = listOf(
     ProductivityTool(
         id = "weekly_plan",
         title = "Weekly plan",
-        description = "Choose rules for weekdays and weekends, then lock your plan",
+        description = "Choose rules for each day, then lock your plan",
         route = "weekly_plan"
     ),
     ProductivityTool(
@@ -144,7 +144,7 @@ class ToolsHubViewModel @Inject constructor(
     fun setForceRead(enabled: Boolean) {
         viewModelScope.launch {
             val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEnabled = enabled) }
-            if (result.refused.any { it == PlanField.FORCE_READ_ENABLED || it == PlanField.WEEKEND }) {
+            if (result.refused.any { it == PlanField.FORCE_READ_ENABLED }) {
                 lockMessage.value = "Locked by your weekly plan — force read stays on until the lock ends."
             }
         }
@@ -153,7 +153,7 @@ class ToolsHubViewModel @Inject constructor(
     fun setNudgeInterval(minutes: Int) {
         viewModelScope.launch {
             val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEveryMin = minutes) }
-            if (result.refused.any { it == PlanField.FORCE_READ_INTERVAL || it == PlanField.WEEKEND }) {
+            if (result.refused.any { it == PlanField.FORCE_READ_INTERVAL }) {
                 lockMessage.value = "Locked by your weekly plan — you can shorten the interval, not lengthen it."
             }
         }
@@ -235,7 +235,7 @@ fun ToolsHubScreen(
                 onClick = { tool.route?.let(onOpenRoute) },
                 extraContent = if (tool.id == "nudges") {
                     {
-                        if (weeklyPlan.fieldLocked(if (weeklyPlan.weekendToday) PlanField.WEEKEND else PlanField.FORCE_READ_ENABLED)) {
+                        if (weeklyPlan.fieldLocked(PlanField.FORCE_READ_ENABLED)) {
                             Spacer(Modifier.height(10.dp))
                             WeeklyLockBadge(weeklyPlan, onClick = { onOpenRoute("weekly_plan") })
                         }

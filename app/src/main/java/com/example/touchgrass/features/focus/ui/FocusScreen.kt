@@ -77,7 +77,7 @@ fun FocusScreen(
 
     // Always the saved list (or the default seed): a refused removal can't leave the UI out of sync.
     val blocked = remembered.ifEmpty { ScreenTimeNudger.WATCHED_PACKAGES }
-    val canRemoveBlocked = !weeklyPlan.locked || PlanField.BLOCKED_APPS in weeklyPlan.readyUnlocks
+    val canRemoveBlocked = !weeklyPlan.fieldLocked(PlanField.BLOCKED_APPS) || PlanField.BLOCKED_APPS in weeklyPlan.readyUnlocks
 
     // Accessibility must be on for any blocking to work.
     val context = LocalContext.current
@@ -150,7 +150,7 @@ fun FocusScreen(
             ) {
                 StartNowCard(
                     blocked = blocked,
-                    lockedBlocked = if (canRemoveBlocked) emptySet() else weeklyPlan.ceiling.blockedPackages,
+                    lockedBlocked = if (canRemoveBlocked) emptySet() else weeklyPlan.effectiveCeiling.blockedPackages,
                     apps = apps,
                     labelOf = viewModel::label,
                     syncToLaptop = syncToLaptop,

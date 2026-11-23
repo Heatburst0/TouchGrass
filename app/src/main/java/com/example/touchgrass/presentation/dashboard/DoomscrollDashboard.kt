@@ -259,7 +259,7 @@ fun DoomscrollDashboard(viewModel: DashboardViewModel, onOpenWeeklyPlan: () -> U
             Spacer(Modifier.height(6.dp))
         }
         val shortsCeiling = weeklyPlan.effectiveCeiling.shortsDailyLimit
-        val shortsField = if (weeklyPlan.weekendToday) PlanField.WEEKEND else PlanField.SHORTS_LIMIT
+        val shortsField = PlanField.SHORTS_LIMIT
         LimitCard(
             limit = limit,
             // Locked: free up to the ceiling for today's rules.

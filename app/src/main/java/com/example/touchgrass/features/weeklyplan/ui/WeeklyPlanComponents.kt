@@ -62,7 +62,7 @@ internal fun StatusBanner(state: WeeklyPlanState) {
 /** Per-field unlock state while locked: request, waiting, or ready to loosen once. */
 @Composable
 internal fun FieldLockStatus(state: WeeklyPlanState, field: PlanField, onRequest: () -> Unit) {
-    if (!state.fieldLocked(field)) return
+    if (!state.locked) return
     val readyAt = state.pendingUnlocks[field]
     when {
         field in state.readyUnlocks -> Tag("UNLOCKED · 1 CHANGE", GrassGreen)

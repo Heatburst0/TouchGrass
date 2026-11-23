@@ -58,7 +58,7 @@ class DashboardViewModel @Inject constructor(
     fun updateShortsLimit(newLimit: Int) {
         viewModelScope.launch {
             val result = weeklyPlanRepo.updateEffective { it.copy(shortsDailyLimit = newLimit) }
-            if (result.refused.any { it == PlanField.SHORTS_LIMIT || it == PlanField.WEEKEND }) {
+            if (result.refused.any { it == PlanField.SHORTS_LIMIT }) {
                 lockMessage.value = "Locked by your weekly plan — you can lower it, not raise it."
             }
         }

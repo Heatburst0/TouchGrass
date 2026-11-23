@@ -40,9 +40,10 @@ fun weeklyLockHint(
     state: WeeklyPlanState,
     field: PlanField,
     canOnlyGo: LockDirection,
-    bound: String? = null
+    bound: String? = null,
+    days: Set<java.time.DayOfWeek> = setOf(state.today.dayOfWeek)
 ): String? {
-    if (!state.fieldLocked(field) || field in state.readyUnlocks) return null
+    if (!state.fieldLocked(field, days) || field in state.readyUnlocks) return null
     val until = state.window.lockedUntil?.let { DAY.format(it.atZone(state.zone)) } ?: "resync"
     if (bound != null) {
         val kind = if (canOnlyGo == LockDirection.DOWN) "max" else "min"
