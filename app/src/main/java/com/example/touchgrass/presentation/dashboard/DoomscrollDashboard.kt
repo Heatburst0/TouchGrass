@@ -89,6 +89,7 @@ private val CardShape = RoundedCornerShape(20.dp)
 fun DoomscrollDashboard(viewModel: DashboardViewModel, onOpenWeeklyPlan: () -> Unit = {}) {
     val stats by viewModel.stats.collectAsState()
     val limit by viewModel.shortsLimit.collectAsState()
+    val reminderThreshold by viewModel.reminderThreshold.collectAsState()
     val effectiveLimit by viewModel.effectiveLimit.collectAsState()
     val extraShorts by viewModel.extraShortsToday.collectAsState()
     val penaltyShorts by viewModel.penaltyShortsToday.collectAsState()
@@ -266,6 +267,16 @@ fun DoomscrollDashboard(viewModel: DashboardViewModel, onOpenWeeklyPlan: () -> U
             ceiling = shortsCeiling,
             lockHint = weeklyLockHint(weeklyPlan, shortsField, LockDirection.DOWN, "$shortsCeiling"),
             onLimitChange = { viewModel.updateShortsLimit(it) }
+        )
+
+        Spacer(Modifier.height(12.dp))
+        ValueSlider(
+            label = "Warn me when N Shorts are left",
+            value = reminderThreshold,
+            range = 0..10,
+            format = { if (it == 0) "Off" else "$it" },
+            caption = { "Once per day for each threshold; 0 = off" },
+            onValueChange = viewModel::updateReminderThreshold
         )
 
         Spacer(Modifier.height(12.dp))

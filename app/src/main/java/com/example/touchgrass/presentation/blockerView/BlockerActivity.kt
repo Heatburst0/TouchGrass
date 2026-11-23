@@ -30,8 +30,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +50,7 @@ import androidx.lifecycle.lifecycleScope
 import com.example.touchgrass.MainActivity
 import com.example.touchgrass.core.manager.ShortsStats
 import com.example.touchgrass.core.manager.ShortsTrackerManager
+import com.example.touchgrass.core.manager.ShortsRules
 import com.example.touchgrass.core.rewards.RewardsManager
 import com.example.touchgrass.formatDuration
 import com.example.touchgrass.ui.theme.AmberWarn
@@ -57,6 +62,7 @@ import com.example.touchgrass.ui.theme.TextSecondary
 import com.example.touchgrass.ui.theme.TouchGrassTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -80,11 +86,23 @@ class BlockerActivity : ComponentActivity() {
                 val stats by trackerManager.stats.collectAsState()
                 val limit by trackerManager.effectiveLimit.collectAsState()
                 val points by rewards.pointsBalance.collectAsState()
+                val banUntil by trackerManager.banUntil.collectAsState()
+                val testMode by trackerManager.testMode.collectAsState()
+                var now by remember { mutableStateOf(System.currentTimeMillis()) }
+                LaunchedEffect(banUntil) {
+                    now = System.currentTimeMillis()
+                    while (now < banUntil) {
+                        delay(1_000L)
+                        now = System.currentTimeMillis()
+                    }
+                }
+                val banned = !testMode && now < banUntil
 
                 BlockerScreen(
                     stats = stats,
                     limit = limit,
                     points = points,
+                    banRemaining = if (banned) ShortsRules.banRemaining(now, banUntil) else null,
                     onRedeem = { redeemAndResume() },
                     onGoRead = { openLibrary() },
                     onExit = { forceHomeAndExit() }
@@ -96,6 +114,7 @@ class BlockerActivity : ComponentActivity() {
     /** Spend points for extra shorts, then get out of the way. */
     private fun redeemAndResume() {
         lifecycleScope.launch {
+            if (trackerManager.isYouTubeBanned()) return@launch
             if (rewards.redeemExtraShorts()) finish()
         }
     }
@@ -125,6 +144,7 @@ private fun BlockerScreen(
     stats: ShortsStats,
     limit: Int,
     points: Int,
+    banRemaining: String?,
     onRedeem: () -> Unit,
     onGoRead: () -> Unit,
     onExit: () -> Unit
@@ -172,7 +192,9 @@ private fun BlockerScreen(
         Spacer(Modifier.height(12.dp))
 
         Text(
-            text = "You hit your limit of $limit shorts.\nThe feed can wait. Your life can't.",
+            text = if (banRemaining != null)
+                "YouTube locked for $banRemaining.\nThis lock cannot be skipped for points."
+            else "You hit your limit of $limit shorts.\nOpening Shorts again locks YouTube for 30 minutes",
             color = TextSecondary,
             fontSize = 16.sp,
             textAlign = TextAlign.Center,
@@ -217,7 +239,13 @@ private fun BlockerScreen(
         Spacer(Modifier.height(12.dp))
 
         // ---- Earn-back paths ----
-        if (points >= RewardsManager.SHORTS_UNLOCK_COST) {
+        if (banRemaining != null) {
+            Text(
+                text = "YouTube unlocks when the 30-minute timer ends.",
+                color = AmberWarn,
+                textAlign = TextAlign.Center
+            )
+        } else if (points >= RewardsManager.SHORTS_UNLOCK_COST) {
             Button(
                 onClick = onRedeem,
                 modifier = Modifier

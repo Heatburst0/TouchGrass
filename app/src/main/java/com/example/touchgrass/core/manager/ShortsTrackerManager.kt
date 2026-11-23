@@ -5,10 +5,17 @@ import com.example.touchgrass.core.analyzer.YouTubeShortsDetector
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.model.ScreenState
 import com.example.touchgrass.core.rewards.RewardsManager
+import com.example.touchgrass.core.notifications.NotifChannel
+import com.example.touchgrass.core.notifications.Notifier
 import com.example.touchgrass.di.ApplicationScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +43,7 @@ class ShortsTrackerManager @Inject constructor(
     private val detector: YouTubeShortsDetector,
     private val settings: SettingsRepository,
     private val rewards: RewardsManager,
+    private val notifier: Notifier,
     @ApplicationScope private val scope: CoroutineScope
 ) {
     private val _stats = MutableStateFlow(ShortsStats())
@@ -61,6 +69,19 @@ class ShortsTrackerManager @Inject constructor(
     private val _triggerBlockEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val triggerBlockEvent = _triggerBlockEvent.asSharedFlow()
 
+    val reminderThreshold: StateFlow<Int> = settings.shortsReminderThreshold
+        .stateIn(scope, SharingStarted.Eagerly, 2)
+
+    private val _banUntil = MutableStateFlow(0L)
+    val banUntil: StateFlow<Long> = _banUntil.asStateFlow()
+    private var kickedOutToday = false
+    private var warnedThresholds = emptySet<Int>()
+    private var awaitingYouTubeExit = false
+    @Volatile private var restored = false
+    private val restoration = CompletableDeferred<Unit>()
+    private data class GuardSnapshot(val day: String, val kicked: Boolean, val warned: Set<Int>, val until: Long)
+    private val guardWrites = Channel<GuardSnapshot>(Channel.UNLIMITED)
+
     /**
      * Detector test mode. When on, tracked shorts are tallied into [testCount] only —
      * the real count, watch time, daily limit and blocking are all left untouched, so
@@ -82,11 +103,32 @@ class ShortsTrackerManager @Inject constructor(
     private var todayKey: String = LocalDate.now().toString()
 
     init {
-        // Restore today's stats so a process kill (or reboot) doesn't wipe progress.
         scope.launch {
+            for (state in guardWrites) {
+                settings.saveShortsGuard(state.day, state.kicked, state.warned, state.until)
+            }
+        }
+        // Restore today's stats so a process kill (or reboot) doesn't wipe progress.
+        scope.launch(Dispatchers.Main.immediate) {
             val persisted = settings.loadToday()
             todayKey = persisted.dateKey
-            // Merge instead of overwrite: events may have arrived before the load finished.
+            val guard = settings.loadShortsGuard(todayKey)
+            kickedOutToday = guard.kicked
+            warnedThresholds = guard.warned
+            _banUntil.value = guard.banUntil
+            // Wait for DataStore's initial emissions before permitting decisions.
+            val storedMode = settings.shortsTestMode.first()
+            testMode.first { it == storedMode }
+            val storedLimit = settings.shortsLimit.first()
+            shortsLimit.first { it == storedLimit }
+            val storedThreshold = settings.shortsReminderThreshold.first()
+            reminderThreshold.first { it == storedThreshold }
+            val extra = settings.extraShortsToday.first()
+            val penalty = settings.penaltyShortsToday.first()
+            rewards.extraShortsToday.first { it == extra }
+            rewards.penaltyShortsToday.first { it == penalty }
+            effectiveLimit.first { it == (storedLimit + extra - penalty).coerceAtLeast(0) }
+            // Accessibility decisions wait until today's persisted count is restored.
             _stats.update {
                 ShortsStats(
                     totalCount = it.totalCount + persisted.count,
@@ -96,6 +138,17 @@ class ShortsTrackerManager @Inject constructor(
             Timber.tag("ShortsTracker").i(
                 "Restored today's stats: %d shorts, %d ms", persisted.count, persisted.timeMillis
             )
+            restored = true
+            restoration.complete(Unit)
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            restoration.await()
+            // Extras, penalties and limit edits can also move the remaining allowance.
+            combine(stats, effectiveLimit, reminderThreshold, testMode) { _, _, _, _ -> Unit }
+                .collect {
+                    rolloverIfNewDay()
+                    maybeWarn()
+                }
         }
     }
 
@@ -103,13 +156,28 @@ class ShortsTrackerManager @Inject constructor(
         scope.launch { settings.setShortsLimit(newLimit) }
     }
 
+    fun updateReminderThreshold(value: Int) {
+        scope.launch { settings.setShortsReminderThreshold(value) }
+    }
+
+    /** Only a foreground window outside YouTube confirms the kick actually left it. */
+    fun onForegroundPackage(packageName: String) {
+        if (packageName !in ShortsRules.YOUTUBE_PACKAGES) awaitingYouTubeExit = false
+    }
+
+    fun isYouTubeBanned(now: Long = System.currentTimeMillis()): Boolean =
+        restored && !testMode.value && now < _banUntil.value
+
+    suspend fun awaitRestoration() = restoration.await()
+
     /** Toggle detector test mode; each session starts the tracked-count from zero. */
     fun setTestMode(enabled: Boolean) {
         _testCount.value = 0
         scope.launch { settings.setShortsTestMode(enabled) }
     }
 
-    fun processAccessibilityEvent(rootNode: AccessibilityNodeInfo) {
+    fun processAccessibilityEvent(rootNode: AccessibilityNodeInfo, packageName: String) {
+        if (!restored) return
         val now = System.currentTimeMillis()
         rolloverIfNewDay()
 
@@ -143,8 +211,9 @@ class ShortsTrackerManager @Inject constructor(
                 }
 
                 if (!testMode.value && _stats.value.totalCount >= effectiveLimit.value) {
-                    maybeTriggerBlock(now)
+                    maybeTriggerBlock(now, packageName in ShortsRules.YOUTUBE_PACKAGES)
                 }
+                maybeWarn()
                 persist()
             }
             is ScreenState.BrowsingFeed -> {
@@ -204,17 +273,67 @@ class ShortsTrackerManager @Inject constructor(
         watchStartAt = 0L
     }
 
-    private fun maybeTriggerBlock(now: Long) {
+    private fun maybeTriggerBlock(now: Long, isYouTube: Boolean) {
+        if (isYouTube) {
+            when (ShortsRules.banDecision(true, kickedOutToday, now, _banUntil.value,
+                testMode.value, awaitingYouTubeExit)) {
+                ShortsRules.BanDecision.NONE -> {
+                    // A failed activity launch/Home must still be retried, without escalation.
+                    if (awaitingYouTubeExit && now - lastBlockAt >= BLOCK_COOLDOWN_MS) {
+                        lastBlockAt = now
+                        _triggerBlockEvent.tryEmit(Unit)
+                    }
+                    return
+                }
+                ShortsRules.BanDecision.START_BAN -> {
+                    _banUntil.value = now + ShortsRules.BAN_DURATION_MS
+                    saveGuard()
+                    notifier.post(NotifChannel.REMINDERS, Notifier.Ids.YOUTUBE_BAN,
+                        "YouTube locked for 30 minutes", "You opened Shorts again after reaching today's limit.")
+                }
+                ShortsRules.BanDecision.KICK -> {
+                    kickedOutToday = true
+                    awaitingYouTubeExit = true
+                    saveGuard()
+                }
+                ShortsRules.BanDecision.BLOCK_BAN -> Unit
+            }
+            bankWatch(now)
+            lastBlockAt = now
+            _triggerBlockEvent.tryEmit(Unit)
+            return
+        }
         if (now - lastBlockAt >= BLOCK_COOLDOWN_MS) {
             lastBlockAt = now
             _triggerBlockEvent.tryEmit(Unit)
         }
     }
 
+    private fun maybeWarn() {
+        val threshold = reminderThreshold.value
+        val count = _stats.value.totalCount
+        val limit = effectiveLimit.value
+        if (count == 0) return
+        if (!ShortsRules.shouldWarn(limit - count, threshold, threshold in warnedThresholds, testMode.value)) return
+        warnedThresholds = warnedThresholds + threshold
+        saveGuard()
+        notifier.post(NotifChannel.REMINDERS, Notifier.Ids.SHORTS_LEFT,
+            "$threshold Shorts left today", "$count/$limit watched")
+    }
+
+    private fun saveGuard() {
+        guardWrites.trySend(GuardSnapshot(todayKey, kickedOutToday, warnedThresholds, _banUntil.value))
+    }
+
     private fun rolloverIfNewDay() {
         val today = LocalDate.now().toString()
         if (today != todayKey) {
             todayKey = today
+            kickedOutToday = false
+            warnedThresholds = emptySet()
+            awaitingYouTubeExit = false
+            lastBlockAt = 0L
+            saveGuard()
             currentFingerprint = null
             currentChannel = null
             currentShortSince = 0L

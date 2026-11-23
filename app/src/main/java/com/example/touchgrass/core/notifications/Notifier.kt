@@ -59,6 +59,8 @@ class Notifier @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = NotificationCompat.Builder(context, channel.id)
+            .setPriority(if (channel.importance >= NotificationManager.IMPORTANCE_HIGH)
+                NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(body)
@@ -122,6 +124,8 @@ class Notifier @Inject constructor(
         const val FOCUS_ONGOING = 1002
         const val FOCUS_DONE = 1003
         const val FOCUS_REMINDER = 1004
+        const val SHORTS_LEFT = 1005
+        const val YOUTUBE_BAN = 1006
         fun commit(goalId: Long): Int = (2000L + goalId).toInt()
     }
 }

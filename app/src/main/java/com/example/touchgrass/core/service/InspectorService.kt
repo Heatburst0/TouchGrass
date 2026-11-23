@@ -8,6 +8,7 @@ import android.widget.Toast
 import com.example.touchgrass.core.analyzer.NodeTreeAnalyzer
 import com.example.touchgrass.features.focus.FocusSessionManager
 import com.example.touchgrass.core.manager.ShortsTrackerManager
+import com.example.touchgrass.core.manager.ShortsRules
 import com.example.touchgrass.core.notifications.Notifier
 import com.example.touchgrass.core.notifications.ServiceReminderWorker
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
@@ -37,6 +38,9 @@ class InspectorService : AccessibilityService() {
     lateinit var trackerManager: ShortsTrackerManager
 
     @Inject
+    lateinit var playbackStopper: PlaybackStopper
+
+    @Inject
     lateinit var screenTimeNudger: ScreenTimeNudger
 
     @Inject
@@ -57,6 +61,7 @@ class InspectorService : AccessibilityService() {
     private var lastAnalysisTime = 0L
     private var lastGoalLockAt = 0L
     private var lastFocusBlockAt = 0L
+    private var lastBanToastAt = 0L
 
     companion object {
         private const val ANALYSIS_COOLDOWN_MS = 500L
@@ -74,15 +79,25 @@ class InspectorService : AccessibilityService() {
         notifier.cancel(Notifier.Ids.ACCESSIBILITY_OFF)
         offTracker.onServiceUp()
 
-        serviceScope.launch {
+        serviceScope.launch(Dispatchers.Main.immediate) {
             trackerManager.triggerBlockEvent.collect {
-                triggerHardBlock()
+                if (trackerManager.testMode.value) return@collect
+                if (trackerManager.isYouTubeBanned()) enforceYouTubeBan()
+                else triggerHardBlock()
+            }
+        }
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            trackerManager.awaitRestoration()
+            if (rootInActiveWindow?.packageName?.toString() in ShortsRules.YOUTUBE_PACKAGES &&
+                trackerManager.isYouTubeBanned()) {
+                enforceYouTubeBan()
             }
         }
 
     }
 
     private fun triggerHardBlock() {
+        playbackStopper.stopPlayback()
         // Prepare the intent to launch the BlockerActivity
         val intent = Intent(this, BlockerActivity::class.java).apply {
             // Required flags when starting an Activity from outside an Activity context
@@ -98,8 +113,32 @@ class InspectorService : AccessibilityService() {
         }
     }
 
+    private fun enforceYouTubeBan() {
+        playbackStopper.stopPlayback()
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        val now = System.currentTimeMillis()
+        if (now - lastBanToastAt >= 2_000L) {
+            lastBanToastAt = now
+            val remaining = ShortsRules.banRemaining(now, trackerManager.banUntil.value)
+            Toast.makeText(this, "YouTube locked for $remaining", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        val eventPackage = event.packageName?.toString() ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            rootInActiveWindow?.packageName?.toString() == eventPackage) {
+            trackerManager.onForegroundPackage(eventPackage)
+        }
+        // Ban enforcement precedes event filtering, detector throttling and other gates.
+        if (eventPackage in ShortsRules.YOUTUBE_PACKAGES && trackerManager.isYouTubeBanned() &&
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                rootInActiveWindow?.packageName?.toString() in ShortsRules.YOUTUBE_PACKAGES)) {
+            enforceYouTubeBan()
+            return
+        }
 
         // 1. FILTER
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
@@ -176,7 +215,10 @@ class InspectorService : AccessibilityService() {
         // 5. EXECUTE (DIRECTLY - NO COROUTINE)
         // We run this directly to ensure 'rootNode' is valid while we read it.
         try {
-            trackerManager.processAccessibilityEvent(rootNode)
+            // Ignore stale events whose active window already belongs to the blocker/Home.
+            if (rootNode.packageName?.toString() == packageName) {
+                trackerManager.processAccessibilityEvent(rootNode, packageName)
+            }
         } catch (e: Exception) {
             Timber.tag("ShortsTracker").e(e, "Error processing event")
         } finally {

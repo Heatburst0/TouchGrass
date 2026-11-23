@@ -31,6 +31,11 @@ class SettingsRepository @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private object Keys {
+        val SHORTS_REMINDER = intPreferencesKey("shorts_reminder_threshold")
+        val SHORTS_GUARD_DAY = stringPreferencesKey("shorts_guard_day")
+        val SHORTS_KICKED = booleanPreferencesKey("shorts_kicked")
+        val SHORTS_WARNED = stringPreferencesKey("shorts_warned_thresholds")
+        val YOUTUBE_BAN_UNTIL = longPreferencesKey("youtube_ban_until")
         val SHORTS_LIMIT = intPreferencesKey("shorts_limit")
         val DAY_KEY = stringPreferencesKey("day_key")
         val DAY_COUNT = intPreferencesKey("day_count")
@@ -66,6 +71,38 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setShortsLimit(limit: Int) {
         context.dataStore.edit { it[Keys.SHORTS_LIMIT] = limit.coerceIn(MIN_LIMIT, MAX_LIMIT) }
+    }
+
+    val shortsReminderThreshold: Flow<Int> = context.dataStore.data
+        .map { (it[Keys.SHORTS_REMINDER] ?: 2).coerceIn(0, 10) }
+
+    suspend fun setShortsReminderThreshold(value: Int) {
+        context.dataStore.edit { it[Keys.SHORTS_REMINDER] = value.coerceIn(0, 10) }
+    }
+
+    val youtubeBanUntil: Flow<Long> = context.dataStore.data
+        .map { it[Keys.YOUTUBE_BAN_UNTIL] ?: 0L }
+
+    data class ShortsGuardState(val kicked: Boolean, val warned: Set<Int>, val banUntil: Long)
+
+    suspend fun loadShortsGuard(day: String): ShortsGuardState {
+        val prefs = context.dataStore.data.first()
+        val sameDay = prefs[Keys.SHORTS_GUARD_DAY] == day
+        return ShortsGuardState(
+            sameDay && prefs[Keys.SHORTS_KICKED] == true,
+            if (sameDay) prefs[Keys.SHORTS_WARNED].orEmpty().split(',').mapNotNull { it.toIntOrNull() }.toSet()
+            else emptySet(),
+            prefs[Keys.YOUTUBE_BAN_UNTIL] ?: 0L
+        )
+    }
+
+    suspend fun saveShortsGuard(day: String, kicked: Boolean, warned: Set<Int>, banUntil: Long) {
+        context.dataStore.edit {
+            it[Keys.SHORTS_GUARD_DAY] = day
+            it[Keys.SHORTS_KICKED] = kicked
+            it[Keys.SHORTS_WARNED] = warned.sorted().joinToString(",")
+            it[Keys.YOUTUBE_BAN_UNTIL] = banUntil
+        }
     }
 
     /** Returns today's stats, or a zeroed snapshot if the stored day is stale. */

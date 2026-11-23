@@ -32,6 +32,9 @@ class DashboardViewModel @Inject constructor(
 
     /** Base limit the user configures. */
     val shortsLimit: StateFlow<Int> = trackerManager.shortsLimit
+    val reminderThreshold: StateFlow<Int> = trackerManager.reminderThreshold
+
+    fun updateReminderThreshold(value: Int) = trackerManager.updateReminderThreshold(value)
 
     /** Base + shorts earned back by reading; what the ring and blocker use. */
     val effectiveLimit: StateFlow<Int> = trackerManager.effectiveLimit
