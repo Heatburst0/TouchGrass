@@ -14,6 +14,7 @@ const HEARTBEAT_SECS: u64 = 25;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     ActiveSession,
+    CountdownAction,
     WorkTargets,
     Schedules,
     Policy,

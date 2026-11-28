@@ -40,8 +40,10 @@ impl ProjectDiscovery {
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
-            if let Ok(uploaded) = self.worker.take().unwrap().join() {
-                self.uploaded.extend(uploaded);
+            if let Some(worker) = self.worker.take() {
+                if let Ok(uploaded) = worker.join() {
+                    self.uploaded.extend(uploaded);
+                }
             }
         }
         if self.worker.is_some() {
@@ -110,12 +112,14 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     let mut policy = Policy::default();
     let mut targets: Vec<WorkTarget> = Vec::new();
     let mut autofocus = AutoFocus::default();
+    let mut live_session = false;
     let mut pending_schedule: Option<(DateTime<Utc>, String, SessionConfig)> = None;
 
     loop {
         let interval = Duration::from_secs(SAMPLE_SECS);
         for event in realtime::wait(interval.saturating_sub(last_sample.elapsed())) {
             match event {
+                Event::CountdownAction => {}
                 Event::ActiveSession => last_poll = None,
                 Event::Schedules | Event::Policy => {
                     last_poll = None;
@@ -124,8 +128,43 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 Event::WorkTargets => last_targets = None,
             }
         }
+        // Clicks are handled before periodic network work or a new foreground sample.
+        let ready = started.elapsed() >= Duration::from_secs(SYNC_SECS) && !live_session;
+        let mut requested = None;
+        while let Some((id, action)) = overlay::take_countdown_action() {
+            match countdown_target(&id, ready && requested.is_none(), &targets, &autofocus) {
+                Ok(target) => match action {
+                    overlay::CountdownAction::Dismiss => {
+                        autofocus.dismiss(&id);
+                        overlay::countdown(None);
+                        crate::log_line(&format!("auto-focus dismissed: {}", target.label));
+                    }
+                    overlay::CountdownAction::StartNow => {
+                        if autofocus.fire_now(&id) {
+                            requested = Some(target.clone());
+                        }
+                    }
+                },
+                Err(reason) => overlay::banner(reason, "", overlay::Tone::Warn),
+            }
+        }
+        if let Some(target) = requested {
+            overlay::countdown(None);
+            if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus) {
+                autofocus.session_finished(started.elapsed().as_secs() as i64);
+                tracker = Tracker::new();
+                last_sample = Instant::now();
+                pending_schedule = None;
+                live_session = false;
+            } else {
+                last_poll = None;
+            }
+            continue;
+        }
         // Early invalidations can poll, but never create extra usage samples.
-        let sample = if sample_due(&mut last_sample, Instant::now()) {
+        let sampled_at = Instant::now();
+        let sample = if sample_due(&mut last_sample, sampled_at) {
+            let foreground = overlay::foreground_window();
             tracker.sample_active();
             // Quota time and auto-focus count the app being open in front of you,
             // with an idle cutoff — not only seconds with keystrokes.
@@ -138,7 +177,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             if !window.app.is_empty() && !seen_apps.contains(&window.app) {
                 pending_apps.insert(window.app.clone(), window.display_name());
             }
-            Some((active, window, project))
+            Some((active, window, project, foreground))
         } else {
             None
         };
@@ -161,12 +200,12 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         }
 
         // Keep sampling during the wait for an imminent scheduled session.
-        if pending_schedule
+        let due = pending_schedule
             .as_ref()
-            .is_some_and(|(at, _, _)| *at <= Utc::now())
-        {
-            let (_, title, scfg) = pending_schedule.take().unwrap();
+            .is_some_and(|(at, _, _)| *at <= Utc::now());
+        if let Some((_, title, scfg)) = due.then(|| pending_schedule.take()).flatten() {
             println!("Starting scheduled \"{title}\"…");
+            overlay::countdown(None);
             if let Err(e) = run_session(&sb, &device_id, &scfg) {
                 eprintln!("session failed: {e}");
             }
@@ -212,22 +251,33 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             });
 
             // 1) A live session started on another device (phone "sync to laptop").
-            if let Ok(Some(a)) = sb.get_active_session() {
-                if a.is_live(Utc::now())
-                    && a.started_at != handled_live
-                    && a.origin_device_id.as_deref() != Some(device_id.as_str())
-                {
-                    handled_live = a.started_at.clone();
-                    println!("Joining a live focus session started on another device…");
-                    let scfg = session_from_config(&a.config, &policy);
-                    if let Err(e) = run_session(&sb, &device_id, &scfg) {
-                        eprintln!("live session failed: {e}");
+            let active_check = sb.get_active_session();
+            if active_check.is_err() {
+                live_session = false;
+            }
+            if let Ok(active) = active_check {
+                live_session = active.as_ref().is_some_and(|a| a.is_live(Utc::now()));
+                if live_session {
+                    overlay::countdown(None);
+                }
+                if let Some(a) = active {
+                    if a.is_live(Utc::now())
+                        && a.started_at != handled_live
+                        && a.origin_device_id.as_deref() != Some(device_id.as_str())
+                    {
+                        handled_live = a.started_at.clone();
+                        println!("Joining a live focus session started on another device…");
+                        let scfg = session_from_config(&a.config, &policy);
+                        overlay::countdown(None);
+                        if let Err(e) = run_session(&sb, &device_id, &scfg) {
+                            eprintln!("live session failed: {e}");
+                        }
+                        autofocus.session_finished(started.elapsed().as_secs() as i64);
+                        tracker = Tracker::new();
+                        last_sample = Instant::now();
+                        pending_schedule = None;
+                        continue;
                     }
-                    autofocus.session_finished(started.elapsed().as_secs() as i64);
-                    tracker = Tracker::new();
-                    last_sample = Instant::now();
-                    pending_schedule = None;
-                    continue;
                 }
             }
 
@@ -273,53 +323,133 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             }
         }
 
-        let Some((active, window, project)) = sample else {
-            continue;
-        };
-
-        // Feed every sample, but never start during the initial target-loading minute.
-        if let Some(target) = autofocus.observe(
-            started.elapsed().as_secs() as i64,
-            SAMPLE_SECS as i64,
-            active,
-            &window.app,
-            project.as_deref(),
-            &targets,
-        ) {
-            if started.elapsed() < Duration::from_secs(SYNC_SECS) {
-                autofocus.defer(&target.id); // targets may still be loading — retry shortly
+        let ready = started.elapsed() >= Duration::from_secs(SYNC_SECS) && !live_session;
+        let fired = sample.as_ref().and_then(|(active, window, project, _)| {
+            autofocus.observe(
+                started.elapsed().as_secs() as i64,
+                SAMPLE_SECS as i64,
+                *active,
+                &window.app,
+                project.as_deref(),
+                &targets,
+            )
+        });
+        if let Some(target) = fired {
+            overlay::countdown(None);
+            if !ready {
+                autofocus.defer(&target.id);
+                if live_session && autofocus.notify_waiting(&target.id) {
+                    overlay::banner(
+                        "Auto-focus waiting \u{2014} a focus session is already running",
+                        "",
+                        overlay::Tone::Warn,
+                    );
+                }
+            } else if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus) {
+                autofocus.session_finished(started.elapsed().as_secs() as i64);
+                tracker = Tracker::new();
+                last_sample = Instant::now();
+                pending_schedule = None;
+                live_session = false;
+                continue;
+            } else {
+                last_poll = None;
                 continue;
             }
-            // Recheck immediately before starting; an unknown live state is skipped too.
-            // An uncleared row past its planned end is stale and must not block forever.
-            match sb.get_active_session() {
-                Ok(Some(a)) if a.is_live(Utc::now()) => {
-                    autofocus.defer(&target.id); // another session is running — retry later
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("auto-focus live session check: {e}");
-                    autofocus.defer(&target.id);
-                    continue;
-                }
-                _ => {}
+        }
+        let upcoming = ready
+            .then(|| {
+                sample.as_ref().and_then(|(_, window, project, _)| {
+                    autofocus.upcoming(&window.app, project.as_deref(), &targets)
+                })
+            })
+            .flatten()
+            .filter(|u| tracker.engaged() && u.remaining_secs <= overlay::COUNTDOWN_SECS);
+        if let Some(u) = upcoming {
+            if let Some((_, window, _, foreground)) = sample.as_ref() {
+                overlay::countdown(Some(overlay::CountdownInfo {
+                    target_id: u.target.id.clone(),
+                    label: target_label(&u.target),
+                    focus_min: u.target.focus_min.clamp(5, 240),
+                    remaining_secs: u.remaining_secs,
+                    sampled_at,
+                    foreground: *foreground,
+                    app_name: window.display_name(),
+                    block_sites: u.target.block_sites,
+                    block_phone: u.target.block_phone,
+                }));
             }
-            crate::log_line(&format!("auto-focus started: {}", target.label));
-            let scfg = auto_session_config(&target, &policy);
-            overlay::banner(
-                &format!("Auto-focus: {}", target.label),
-                &format!("{} min focus — distractions blocked", scfg.focus_min),
-                overlay::Tone::Good,
-            );
-            if let Err(e) = run_session(&sb, &device_id, &scfg) {
-                eprintln!("auto-focus session failed: {e}");
-            }
-            autofocus.session_finished(started.elapsed().as_secs() as i64);
-            tracker = Tracker::new();
-            last_sample = Instant::now();
-            pending_schedule = None;
+        } else if sample.is_some() || !ready {
+            overlay::countdown(None);
         }
     }
+}
+
+fn target_label(target: &WorkTarget) -> String {
+    target
+        .project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(&target.label)
+        .to_string()
+}
+
+fn countdown_target<'a>(
+    id: &str,
+    ready: bool,
+    targets: &'a [WorkTarget],
+    autofocus: &AutoFocus,
+) -> std::result::Result<&'a WorkTarget, &'static str> {
+    let target = targets
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("Auto-focus unavailable \u{2014} target was removed")?;
+    if !target.enabled || !target.auto_focus {
+        return Err("Auto-focus unavailable \u{2014} target is disabled");
+    }
+    if !autofocus.armed(id) {
+        return Err("Auto-focus unavailable \u{2014} this streak was already handled");
+    }
+    if !ready {
+        return Err("Auto-focus unavailable \u{2014} agent is not ready or a session is running");
+    }
+    Ok(target)
+}
+
+fn start_auto_session(
+    sb: &crate::supabase::Supabase,
+    device_id: &str,
+    target: &WorkTarget,
+    policy: &Policy,
+    autofocus: &mut AutoFocus,
+) -> bool {
+    // Only a confirmed live session defers; offline laptops enforce locally.
+    match sb.get_active_session() {
+        Ok(Some(a)) if a.is_live(Utc::now()) => {
+            autofocus.defer(&target.id);
+            if autofocus.notify_waiting(&target.id) {
+                overlay::banner(
+                    "Auto-focus waiting \u{2014} a focus session is already running",
+                    "",
+                    overlay::Tone::Warn,
+                );
+            }
+            return false;
+        }
+        Err(e) => {
+            crate::log_line(&format!(
+                "auto-focus live session check failed; starting locally: {e:#}"
+            ));
+        }
+        _ => {}
+    }
+    overlay::countdown(None);
+    crate::log_line(&format!("auto-focus started: {}", target.label));
+    let scfg = auto_session_config(target, policy);
+    if let Err(e) = run_session(sb, device_id, &scfg) {
+        eprintln!("auto-focus session failed: {e}");
+    }
+    true
 }
 
 /// Auto-focus uses the desktop policy and optionally broadcasts to the phone.
@@ -446,216 +576,4 @@ fn weekday_from(name: &str) -> Option<Weekday> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn early_wakeups_do_not_advance_the_sampling_clock() {
-        let start = Instant::now();
-        let mut last = start;
-        let mut samples = Vec::new();
-        // Realtime may wake us several times between normal usage samples.
-        for second in [0, 1, 2, 4, 5, 5, 6, 9, 10, 11, 30, 31, 34, 35] {
-            if sample_due(&mut last, start + Duration::from_secs(second)) {
-                samples.push(second);
-            }
-        }
-        assert_eq!(samples, vec![5, 10, 30, 35]);
-    }
-    use serde_json::json;
-
-    fn utc(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
-    fn schedule(time: &str, zone: &str) -> RemoteSchedule {
-        serde_json::from_value(json!({
-            "id": "test",
-            "start_local_time": time,
-            "timezone": zone,
-            "recurrence": { "type": "DAILY" }
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn parses_hhmm_with_defaults() {
-        assert_eq!(parse_hhmm("14:35"), (14, 35));
-        assert_eq!(parse_hhmm("09:00"), (9, 0));
-        assert_eq!(parse_hhmm("junk"), (9, 0));
-        assert_eq!(parse_hhmm(""), (9, 0));
-    }
-
-    #[test]
-    fn parses_daily_and_weekly_days_ignoring_unknown_names() {
-        assert_eq!(parse_days(&json!({ "type": "DAILY" })), None);
-        assert_eq!(
-            parse_days(&json!({ "type": "WEEKLY", "days": ["MONDAY", "friday", "junk", 3] })),
-            Some(HashSet::from([Weekday::Mon, Weekday::Fri]))
-        );
-    }
-
-    #[test]
-    fn same_day_later_time() {
-        assert_eq!(
-            next_run_utc(&schedule("09:00", "UTC"), utc("2026-10-25T08:00:00Z")),
-            Some(utc("2026-10-25T09:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn passed_time_runs_next_day() {
-        for now in ["2026-10-25T10:00:00Z", "2026-10-25T09:00:00Z"] {
-            assert_eq!(
-                next_run_utc(&schedule("09:00", "UTC"), utc(now)),
-                Some(utc("2026-10-26T09:00:00Z"))
-            );
-        }
-    }
-
-    #[test]
-    fn weekly_picks_next_matching_weekday() {
-        let mut sched = schedule("09:00", "UTC");
-        sched.recurrence = json!({ "type": "WEEKLY", "days": ["MONDAY"] });
-        assert_eq!(
-            next_run_utc(&sched, utc("2026-10-25T10:00:00Z")),
-            Some(utc("2026-10-26T09:00:00Z"))
-        );
-        assert_eq!(
-            next_run_utc(&sched, utc("2026-10-26T10:00:00Z")),
-            Some(utc("2026-11-02T09:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn stored_timezone_changes_utc_time() {
-        let now = utc("2026-10-25T00:00:00Z");
-        assert_eq!(
-            next_run_utc(&schedule("09:00", "Asia/Kolkata"), now),
-            Some(utc("2026-10-25T03:30:00Z"))
-        );
-        assert_eq!(
-            next_run_utc(&schedule("09:00", "UTC"), now),
-            Some(utc("2026-10-25T09:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn weekday_uses_schedule_zone() {
-        let mut sched = schedule("09:00", "Asia/Kolkata");
-        sched.recurrence = json!({ "type": "WEEKLY", "days": ["MONDAY"] });
-        // It is already Monday in Kolkata while UTC is still Sunday.
-        assert_eq!(
-            next_run_utc(&sched, utc("2026-10-25T23:00:00Z")),
-            Some(utc("2026-10-26T03:30:00Z"))
-        );
-    }
-
-    #[test]
-    fn invalid_or_missing_zone_falls_back_to_local() {
-        let now = utc("2026-10-25T00:00:00Z");
-        for zone in ["not/a-zone", ""] {
-            let sched = schedule("09:00", zone);
-            assert_eq!(
-                next_run_utc(&sched, now),
-                next_run_in_zone(&sched, now, Local)
-            );
-            assert!(next_run_utc(&sched, now).is_some());
-        }
-        let missing: RemoteSchedule =
-            serde_json::from_value(json!({"id": "test", "start_local_time": "09:00"})).unwrap();
-        assert!(missing.timezone.is_empty());
-        assert_eq!(
-            next_run_utc(&missing, now),
-            next_run_in_zone(&missing, now, Local)
-        );
-    }
-
-    #[test]
-    fn spring_forward_gap_skips_to_next_valid_day() {
-        assert_eq!(
-            next_run_utc(
-                &schedule("02:30", "America/New_York"),
-                utc("2026-03-08T05:00:00Z")
-            ),
-            Some(utc("2026-03-09T06:30:00Z"))
-        );
-    }
-
-    #[test]
-    fn fall_back_uses_earliest_occurrence() {
-        let sched = schedule("01:30", "America/New_York");
-        assert_eq!(
-            next_run_utc(&sched, utc("2026-11-01T04:00:00Z")),
-            Some(utc("2026-11-01T05:30:00Z"))
-        );
-        assert_eq!(
-            next_run_utc(&sched, utc("2026-11-01T06:00:00Z")),
-            Some(utc("2026-11-02T06:30:00Z"))
-        );
-    }
-
-    #[test]
-    fn session_config_defaults_and_policy() {
-        let policy = Policy {
-            allowed_apps: vec!["editor".into()],
-            blocked_apps: vec!["game".into()],
-            force_quit_apps: vec!["chat".into()],
-            blocked_sites: vec!["example.com".into()],
-        };
-        let cfg = session_from_config(&json!({}), &policy);
-        assert_eq!((cfg.focus_min, cfg.break_min, cfg.cycles), (25, 5, 1));
-        assert!(!cfg.block_sites);
-        assert!(cfg.watch_remote_stop);
-        assert!(!cfg.broadcast);
-        assert_eq!(cfg.allowed_apps, policy.allowed_apps);
-        assert_eq!(cfg.blocked_apps, policy.blocked_apps);
-        assert_eq!(cfg.force_quit_apps, policy.force_quit_apps);
-        assert_eq!(cfg.blocked_sites, policy.blocked_sites);
-    }
-
-    #[test]
-    fn auto_config_clamps_duration_and_uses_target_gates() {
-        for (duration, expected) in [(0, 5), (50, 50), (300, 240)] {
-            let target = WorkTarget {
-                label: "Build".into(),
-                focus_min: duration,
-                block_sites: false,
-                block_phone: false,
-                ..WorkTarget::default()
-            };
-            let cfg = auto_session_config(&target, &Policy::default());
-            assert_eq!((cfg.focus_min, cfg.break_min, cfg.cycles), (expected, 0, 1));
-            assert!(!cfg.block_sites);
-            assert!(!cfg.broadcast);
-            assert!(cfg.watch_remote_stop);
-            assert_eq!(cfg.label.as_deref(), Some("Build"));
-            assert_eq!(cfg.source.as_deref(), Some("AUTO"));
-        }
-        let cfg = auto_session_config(&WorkTarget::default(), &Policy::default());
-        assert!(cfg.block_sites && cfg.broadcast);
-    }
-
-    #[test]
-    fn session_config_clamps_nonpositive_values() {
-        for value in [0, -5] {
-            let cfg = session_from_config(
-                &json!({ "focusBlockMin": value, "breakMin": value, "cycles": value }),
-                &Policy::default(),
-            );
-            assert_eq!((cfg.focus_min, cfg.break_min, cfg.cycles), (1, 0, 1));
-            assert!(cfg.watch_remote_stop);
-        }
-    }
-
-    #[test]
-    fn session_config_honors_site_block_gate() {
-        for block_sites in [true, false] {
-            let cfg = session_from_config(&json!({"blockSites": block_sites}), &Policy::default());
-            assert_eq!(cfg.block_sites, block_sites);
-            assert!(cfg.watch_remote_stop);
-        }
-    }
-}
+mod tests;

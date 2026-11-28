@@ -5,11 +5,17 @@ pub const GAP_TOLERANCE_SECS: i64 = 90;
 pub const REARM_GAP_SECS: i64 = 15 * 60;
 pub const RETRY_AFTER_SECS: i64 = 60;
 
+pub struct Upcoming {
+    pub target: WorkTarget,
+    pub remaining_secs: i64,
+}
+
 #[derive(Default)]
 struct Streak {
     active: i64,
     gap: i64,
     disarmed: bool,
+    waiting_notified: bool,
 }
 
 /// Pure auto-focus decisions; only observed samples count, never session time.
@@ -53,6 +59,7 @@ impl AutoFocus {
                 streak.gap = streak.gap.saturating_add(secs);
                 if streak.gap > GAP_TOLERANCE_SECS {
                     streak.active = 0;
+                    streak.waiting_notified = false;
                 }
                 if streak.gap >= REARM_GAP_SECS {
                     streak.disarmed = false;
@@ -71,8 +78,64 @@ impl AutoFocus {
         fired
     }
 
-    /// The start couldn't happen (e.g. the live-session check failed or another
-    /// session is running): stay armed and try again after another minute of work.
+    pub fn upcoming(
+        &self,
+        app: &str,
+        project: Option<&str>,
+        targets: &[WorkTarget],
+    ) -> Option<Upcoming> {
+        targets.iter().find_map(|target| {
+            let streak = self.streaks.get(&target.id)?;
+            let remaining_secs = target
+                .auto_focus_after_min
+                .max(1)
+                .saturating_mul(60)
+                .saturating_sub(streak.active);
+            (target.enabled
+                && target.auto_focus
+                && !streak.disarmed
+                && streak.active > 0
+                && remaining_secs > 0
+                && matches_target(target, app, project))
+            .then(|| Upcoming {
+                target: target.clone(),
+                remaining_secs,
+            })
+        })
+    }
+
+    pub fn armed(&self, id: &str) -> bool {
+        self.streaks.get(id).is_some_and(|s| !s.disarmed)
+    }
+
+    /// Notify only once until the continuous work streak resets.
+    pub fn notify_waiting(&mut self, id: &str) -> bool {
+        let Some(s) = self.streaks.get_mut(id) else {
+            return false;
+        };
+        let first = !s.waiting_notified;
+        s.waiting_notified = true;
+        first
+    }
+
+    pub fn dismiss(&mut self, target_id: &str) {
+        if let Some(streak) = self.streaks.get_mut(target_id) {
+            streak.disarmed = true;
+        }
+    }
+
+    pub fn fire_now(&mut self, target_id: &str) -> bool {
+        let Some(streak) = self.streaks.get_mut(target_id) else {
+            return false;
+        };
+        if streak.disarmed {
+            return false;
+        }
+        streak.disarmed = true;
+        true
+    }
+
+    /// Another live session prevented the start: stay armed and try again after another minute of work.
     pub fn defer(&mut self, target_id: &str) {
         if let Some(streak) = self.streaks.get_mut(target_id) {
             streak.disarmed = false;
@@ -123,6 +186,88 @@ mod tests {
     }
 
     #[test]
+    fn upcoming_tracks_remaining_match_and_priority_without_firing() {
+        let mut s = AutoFocus::default();
+        let t = target();
+        let other = WorkTarget {
+            id: "other".into(),
+            ..target()
+        };
+        let mut targets = vec![t.clone(), other.clone()];
+        assert!(s.upcoming("code", None, &targets).is_none());
+        assert!(s.observe(5, 5, true, "code", None, &targets).is_none());
+        let u = s.upcoming("code", None, &targets).unwrap();
+        assert_eq!((u.target.id, u.remaining_secs), (t.id.clone(), 55));
+        assert!(s.upcoming("browser", None, &targets).is_none());
+        targets[0].project = Some("wanted".into());
+        assert_eq!(
+            s.upcoming("code", None, &targets).unwrap().target.id,
+            other.id
+        );
+        targets[0].project = None;
+        targets[0].enabled = false;
+        assert_eq!(
+            s.upcoming("code", None, &targets).unwrap().target.id,
+            other.id
+        );
+        targets[1].auto_focus = false;
+        assert!(s.upcoming("code", None, &targets).is_none());
+        assert!(s.upcoming("code", None, &[]).is_none());
+        assert!(sample(&mut s, 60, 55, true, &t));
+        assert!(s.upcoming("code", None, &[t]).is_none());
+    }
+
+    #[test]
+    fn dismissal_disarms_only_that_target_until_a_continuous_rearm_gap() {
+        let mut s = AutoFocus::default();
+        let t = target();
+        let other = WorkTarget {
+            id: "other".into(),
+            ..target()
+        };
+        assert!(s
+            .observe(5, 5, true, "code", None, &[t.clone(), other.clone()])
+            .is_none());
+        s.dismiss(&t.id);
+        assert_eq!(
+            s.upcoming("code", None, &[t.clone(), other.clone()])
+                .unwrap()
+                .target
+                .id,
+            other.id
+        );
+        assert!(!sample(&mut s, 60, 55, true, &t));
+        assert!(!sample(&mut s, 955, 895, false, &t));
+        assert!(!sample(&mut s, 960, 5, true, &t));
+        assert!(!sample(&mut s, 1860, REARM_GAP_SECS, false, &t));
+        assert!(!sample(&mut s, 1865, 5, true, &t));
+        assert_eq!(s.upcoming("code", None, &[t]).unwrap().remaining_secs, 55);
+    }
+
+    #[test]
+    fn early_fire_disarms_and_can_defer_or_finish_like_natural_fire() {
+        let mut s = AutoFocus::default();
+        let t = target();
+        assert!(!s.fire_now(&t.id));
+        assert!(!sample(&mut s, 55, 55, true, &t));
+        assert!(s.fire_now(&t.id));
+        assert!(!s.fire_now(&t.id));
+        assert!(s.upcoming("code", None, &[t.clone()]).is_none());
+        s.defer(&t.id);
+        assert!(!sample(&mut s, 115, 60, true, &t));
+        assert_eq!(
+            s.upcoming("code", None, &[t.clone()])
+                .unwrap()
+                .remaining_secs,
+            5
+        );
+        assert!(sample(&mut s, 120, 5, true, &t));
+        s.session_finished(180);
+        assert!(s.upcoming("code", None, &[t.clone()]).is_none());
+        assert!(!s.fire_now(&t.id));
+    }
+
+    #[test]
     fn deferred_start_retries_after_another_minute_of_work() {
         let mut s = AutoFocus::default();
         let t = target();
@@ -130,6 +275,20 @@ mod tests {
         s.defer(&t.id);
         assert!(!sample(&mut s, 65, 5, true, &t)); // …not immediately again
         assert!(sample(&mut s, 120, 55, true, &t)); // one more minute of work → retry
+    }
+
+    #[test]
+    fn waiting_notice_survives_retries_and_resets_with_the_work_streak() {
+        let mut s = AutoFocus::default();
+        let t = target();
+        assert!(sample(&mut s, 60, 60, true, &t));
+        s.defer(&t.id);
+        assert!(s.notify_waiting(&t.id));
+        assert!(sample(&mut s, 120, 60, true, &t));
+        s.defer(&t.id);
+        assert!(!s.notify_waiting(&t.id));
+        assert!(!sample(&mut s, 215, 95, false, &t));
+        assert!(s.notify_waiting(&t.id));
     }
 
     #[test]

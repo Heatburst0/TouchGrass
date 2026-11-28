@@ -228,12 +228,22 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     }
 
     let started = Utc::now();
-    if cfg.broadcast {
-        let _ = sb.set_active_session(&started.to_rfc3339(), device_id, broadcast_config(cfg));
-    }
+    let broadcast_active = cfg.broadcast
+        && sb
+            .set_active_session(&started.to_rfc3339(), device_id, broadcast_config(cfg))
+            .is_ok();
 
+    let title = if cfg.source.as_deref() == Some("AUTO") {
+        format!(
+            "Auto-focus started \u{b7} {} \u{b7} {} min",
+            cfg.label.as_deref().unwrap_or("Focus"),
+            cfg.focus_min
+        )
+    } else {
+        "Focus session started".to_string()
+    };
     overlay::banner(
-        "Focus session started",
+        &title,
         &format!(
             "{}×{}m focus{}{}",
             cfg.cycles,
@@ -263,7 +273,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     let mut ran_full_time = true;
     let mut remote = RemoteStop {
         last_check: Instant::now(),
-        observed_active: cfg.broadcast || cfg.source.as_deref() != Some("AUTO"),
+        observed_active: broadcast_active || cfg.source.as_deref() != Some("AUTO"),
         deferred: Vec::new(),
     };
     let mut last_usage_flush = Instant::now();
