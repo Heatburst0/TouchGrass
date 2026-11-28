@@ -75,10 +75,10 @@ fun QuizQuestionsView(
                         .fillMaxWidth()
                         .padding(vertical = 3.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) GrassGreen.copy(alpha = 0.12f) else Ink)
+                        .background(if (selected) TextPrimary.copy(alpha = 0.08f) else Ink)
                         .border(
                             1.dp,
-                            if (selected) GrassGreen else InkBorder,
+                            if (selected) TextPrimary else InkBorder,
                             RoundedCornerShape(10.dp)
                         )
                         .clickable { onSelect(qIndex, oIndex) }
@@ -89,8 +89,8 @@ fun QuizQuestionsView(
                         modifier = Modifier
                             .size(16.dp)
                             .clip(CircleShape)
-                            .border(2.dp, if (selected) GrassGreen else TextSecondary, CircleShape)
-                            .background(if (selected) GrassGreen else Ink)
+                            .border(2.dp, if (selected) TextPrimary else TextSecondary, CircleShape)
+                            .background(if (selected) TextPrimary else Ink)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
@@ -111,7 +111,7 @@ fun QuizQuestionsView(
         modifier = Modifier.fillMaxWidth().height(54.dp),
         shape = RoundedCornerShape(16.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = GrassGreen,
+            containerColor = TextPrimary,
             contentColor = Ink,
             disabledContainerColor = InkBorder,
             disabledContentColor = TextSecondary
@@ -128,6 +128,8 @@ fun QuizQuestionsView(
 
 @Composable
 fun QuizResultView(
+    questions: List<QuizQuestion>,
+    answers: Map<Int, Int>,
     correct: Int,
     total: Int,
     passed: Boolean,
@@ -158,13 +160,38 @@ fun QuizResultView(
         )
         Spacer(Modifier.height(8.dp))
         Text(
+            text = "Pass mark: ${(total * 2 + 2) / 3} of $total",
+            color = TextSecondary,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
             text = detail,
             color = if (passed) GrassGreen else TextSecondary,
             fontSize = 14.sp,
             textAlign = TextAlign.Center
         )
 
-        Spacer(Modifier.height(32.dp))
+        Spacer(Modifier.height(24.dp))
+        questions.forEachIndexed { index, question ->
+            val selected = answers[index]
+            val correctAnswer = selected == question.correctIndex
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(InkElevated).padding(16.dp)
+            ) {
+                Text("${index + 1}. ${question.question}", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (correctAnswer) "✓ Correct — Your answer: ${question.options.getOrNull(selected ?: -1).orEmpty()}"
+                    else "✕ Your answer: ${question.options.getOrNull(selected ?: -1) ?: "No answer"}",
+                    color = if (correctAnswer) GrassGreen else DangerRed
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("✓ Right answer: ${question.options.getOrNull(question.correctIndex).orEmpty()}", color = GrassGreen)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
 
         Button(
             onClick = onPrimary,

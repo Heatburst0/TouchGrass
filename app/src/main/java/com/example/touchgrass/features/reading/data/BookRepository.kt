@@ -13,6 +13,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
 import java.io.File
 import java.util.UUID
@@ -25,7 +27,16 @@ class BookRepository @Inject constructor(
     private val bookDao: BookDao,
     private val pageReadDao: PageReadDao
 ) {
+    private val bookLock = Mutex()
+
     val books: Flow<List<BookWithProgress>> = bookDao.booksWithProgress()
+
+    fun observeBook(id: Long): Flow<BookEntity?> = bookDao.observe(id)
+
+    /** Serializes removal with in-flight progress writes and quiz credit. */
+    suspend fun <T> withBook(id: Long, action: suspend () -> T): T? = bookLock.withLock {
+        if (bookDao.get(id) == null) null else action()
+    }
 
     suspend fun getBook(id: Long): BookEntity? = bookDao.get(id)
 
@@ -94,9 +105,19 @@ class BookRepository @Inject constructor(
         }
     }
 
-    suspend fun deleteBook(book: BookEntity) = withContext(Dispatchers.IO) {
-        if (book.filePath.isNotBlank()) File(book.filePath).delete()
-        bookDao.delete(book.id)
+    suspend fun deleteBook(
+        book: BookEntity,
+        canDelete: suspend () -> Boolean = { true }
+    ): Boolean = withContext(Dispatchers.IO) {
+        bookLock.withLock {
+            if (!canDelete()) return@withLock false
+            if (book.filePath.isNotBlank()) {
+                val file = File(book.filePath)
+                check(!file.exists() || file.delete()) { "Could not delete this PDF. Try again." }
+            }
+            bookDao.delete(book.id)
+            true
+        }
     }
 
     suspend fun saveLastPage(bookId: Long, page: Int) = bookDao.updateLastPage(bookId, page)
@@ -105,7 +126,7 @@ class BookRepository @Inject constructor(
      * Records a dwell-read page as PENDING (unverified — no points yet).
      * Returns false if the page already has a row (pending or verified).
      */
-    suspend fun markPagePending(bookId: Long, pageIndex: Int): Boolean =
+    suspend fun markPagePending(bookId: Long, pageIndex: Int): Boolean = withBook(bookId) {
         pageReadDao.insertIgnore(
             PageReadEntity(
                 bookId = bookId,
@@ -114,6 +135,7 @@ class BookRepository @Inject constructor(
                 verified = false
             )
         ) != -1L
+    } ?: false
 
     /** Flips quiz-passed pages to verified; caller awards the points. */
     suspend fun verifyPages(bookId: Long, pages: List<Int>) =

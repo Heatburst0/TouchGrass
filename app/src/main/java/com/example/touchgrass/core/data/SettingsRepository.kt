@@ -44,6 +44,7 @@ class SettingsRepository @Inject constructor(
         val EXTRA_SHORTS_COUNT = intPreferencesKey("extra_shorts_count")
         val NUDGE_DAY = stringPreferencesKey("nudge_day")
         val NUDGE_BUCKET = intPreferencesKey("nudge_bucket")
+        val FORCE_READ_BOOK_ID = longPreferencesKey("force_read_book_id")
         val READING_GATE_ENABLED = booleanPreferencesKey("reading_gate_enabled")
         val READING_GATE_PENDING = booleanPreferencesKey("reading_gate_pending")
         val PENALTY_SHORTS_DAY = stringPreferencesKey("penalty_shorts_day")
@@ -292,6 +293,16 @@ class SettingsRepository @Inject constructor(
     }
 
     // ---- Force-read gate (screen-time balance) ----
+
+    val forceReadBookId: Flow<Long?> = context.dataStore.data
+        .map { it[Keys.FORCE_READ_BOOK_ID] }
+
+    suspend fun setForceReadBookId(bookId: Long?) {
+        context.dataStore.edit {
+            if (bookId == null) it.remove(Keys.FORCE_READ_BOOK_ID)
+            else it[Keys.FORCE_READ_BOOK_ID] = bookId
+        }
+    }
 
     /** User opted into hard-blocking watch apps until a page is verified. */
     val readingGateEnabled: Flow<Boolean> = context.dataStore.data

@@ -1,9 +1,7 @@
 package com.example.touchgrass.features.reading.ui
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,7 +21,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -47,187 +44,20 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import com.example.touchgrass.core.rewards.RewardsManager
-import com.example.touchgrass.features.reading.ReadingCredit
-import com.example.touchgrass.features.reading.data.BookRepository
-import com.example.touchgrass.features.reading.quiz.QuizGenerationException
-import com.example.touchgrass.features.reading.quiz.QuizCoordinator
-import com.example.touchgrass.features.reading.quiz.QuizQuestion
 import com.example.touchgrass.ui.theme.AmberWarn
-import com.example.touchgrass.ui.theme.DangerRed
 import com.example.touchgrass.ui.theme.GrassGreen
 import com.example.touchgrass.ui.theme.Ink
 import com.example.touchgrass.ui.theme.InkBorder
 import com.example.touchgrass.ui.theme.InkElevated
 import com.example.touchgrass.ui.theme.TextPrimary
 import com.example.touchgrass.ui.theme.TextSecondary
-import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import timber.log.Timber
 import java.io.File
-import java.util.UUID
-import javax.inject.Inject
-
-sealed interface QuizPhase {
-    data object Capture : QuizPhase
-    data object Generating : QuizPhase
-    data class Quiz(val questions: List<QuizQuestion>) : QuizPhase
-    data class Result(
-        val correct: Int,
-        val total: Int,
-        val passed: Boolean,
-        val pagesCredited: Int,
-        val pointsEarned: Int
-    ) : QuizPhase
-}
-
-data class QuizUiState(
-    val bookTitle: String = "",
-    val phase: QuizPhase = QuizPhase.Capture,
-    val photos: List<File> = emptyList(),
-    val answers: Map<Int, Int> = emptyMap(),
-    val error: String? = null
-)
-
-@HiltViewModel
-class QuizSessionViewModel @Inject constructor(
-    savedStateHandle: SavedStateHandle,
-    @ApplicationContext private val context: Context,
-    private val repo: BookRepository,
-    private val rewards: RewardsManager,
-    private val readingCredit: ReadingCredit,
-    private val quizCoordinator: QuizCoordinator
-) : ViewModel() {
-
-    private val bookId: Long = checkNotNull(savedStateHandle["bookId"])
-
-    private val _uiState = MutableStateFlow(QuizUiState())
-    val uiState: StateFlow<QuizUiState> = _uiState.asStateFlow()
-
-    val points: StateFlow<Int> = rewards.pointsBalance
-
-    init {
-        viewModelScope.launch {
-            _uiState.update { it.copy(bookTitle = repo.getBook(bookId)?.title ?: "") }
-        }
-    }
-
-    fun newPhotoFile(): File {
-        val dir = File(context.cacheDir, "quiz").apply { mkdirs() }
-        return File(dir, "${UUID.randomUUID()}.jpg")
-    }
-
-    fun onPhotoTaken(file: File) {
-        if (file.exists() && file.length() > 0) {
-            _uiState.update { it.copy(photos = it.photos + file, error = null) }
-        }
-    }
-
-    fun importFromGallery(uris: List<Uri>) {
-        if (uris.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val copied = uris.mapNotNull { uri ->
-                runCatching {
-                    val file = newPhotoFile()
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        file.outputStream().use { input.copyTo(it) }
-                    }
-                    file.takeIf { it.length() > 0 }
-                }.getOrNull()
-            }
-            _uiState.update { it.copy(photos = it.photos + copied, error = null) }
-        }
-    }
-
-    fun removePhoto(file: File) {
-        file.delete()
-        _uiState.update { it.copy(photos = it.photos - file) }
-    }
-
-    fun generateQuiz() {
-        val photos = _uiState.value.photos
-        if (photos.isEmpty()) return
-        _uiState.update { it.copy(phase = QuizPhase.Generating, answers = emptyMap(), error = null) }
-        viewModelScope.launch {
-            try {
-                val questions = quizCoordinator.makeQuiz(photos)
-                _uiState.update { it.copy(phase = QuizPhase.Quiz(questions)) }
-            } catch (e: QuizGenerationException) {
-                _uiState.update { it.copy(phase = QuizPhase.Capture, error = e.message) }
-            } catch (e: Exception) {
-                Timber.tag("Quiz").e(e, "Quiz generation failed")
-                _uiState.update {
-                    it.copy(phase = QuizPhase.Capture, error = "Something went wrong. Try again.")
-                }
-            }
-        }
-    }
-
-    fun selectAnswer(questionIndex: Int, optionIndex: Int) {
-        _uiState.update { it.copy(answers = it.answers + (questionIndex to optionIndex)) }
-    }
-
-    fun submit() {
-        val state = _uiState.value
-        val quiz = state.phase as? QuizPhase.Quiz ?: return
-        if (state.answers.size < quiz.questions.size) return
-
-        val correct = quiz.questions.withIndex()
-            .count { (i, q) -> state.answers[i] == q.correctIndex }
-        // Pass bar: at least 2 of 3 (score >= 2/3 of total)
-        val passed = correct * 3 >= quiz.questions.size * 2
-
-        viewModelScope.launch {
-            var credited = 0
-            var earned = 0
-            if (passed) {
-                val pages = repo.creditPhysicalPages(bookId, state.photos.size)
-                credited = pages.size
-                readingCredit.recordVerifiedPages(bookId, pages)
-                earned = credited * RewardsManager.POINTS_PER_PAGE
-                // Session photos are consumed once credited
-                withContext(Dispatchers.IO) { state.photos.forEach(File::delete) }
-            }
-            _uiState.update {
-                it.copy(
-                    phase = QuizPhase.Result(
-                        correct = correct,
-                        total = quiz.questions.size,
-                        passed = passed,
-                        pagesCredited = credited,
-                        pointsEarned = earned
-                    ),
-                    photos = if (passed) emptyList() else it.photos
-                )
-            }
-        }
-    }
-
-    /** After a failed quiz: new questions on the same photos. */
-    fun retry() = generateQuiz()
-
-    /** After a pass: back to capture for the next reading session. */
-    fun startNewSession() {
-        _uiState.update { it.copy(phase = QuizPhase.Capture, answers = emptyMap(), error = null) }
-    }
-}
-
-// ---------------------------------------------------------------------------
 
 @Composable
 fun QuizSessionScreen(
@@ -284,6 +114,10 @@ fun QuizSessionScreen(
         Spacer(Modifier.height(20.dp))
 
         when (val phase = state.phase) {
+            QuizPhase.Removed -> {
+                Text(state.error.orEmpty(), color = TextSecondary)
+                Button(onClick = onDone) { Text("Back to Library") }
+            }
             QuizPhase.Capture -> CaptureContent(
                 photos = state.photos,
                 error = state.error,
@@ -330,6 +164,8 @@ fun QuizSessionScreen(
             }
 
             is QuizPhase.Result -> QuizResultView(
+                questions = phase.questions,
+                answers = phase.answers,
                 correct = phase.correct,
                 total = phase.total,
                 passed = phase.passed,

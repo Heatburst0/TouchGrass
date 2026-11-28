@@ -11,6 +11,7 @@ import com.example.touchgrass.R
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.data.db.BookDao
 import com.example.touchgrass.di.ApplicationScope
+import com.example.touchgrass.features.reading.chooseForceReadBook
 import com.example.touchgrass.formatDuration
 import com.example.touchgrass.hasUsageAccess
 import com.example.touchgrass.presentation.gate.ReadingGateActivity
@@ -70,7 +71,7 @@ class ScreenTimeNudger @Inject constructor(
                 // Force-read mode: take over the screen with the user's PDF
                 // instead of politely notifying.
                 val gateBook =
-                    if (settings.readingGateEnabled.first()) bookDao.latestPdfBook() else null
+                    if (settings.readingGateEnabled.first()) forceReadBook() else null
                 if (gateBook != null) {
                     settings.setReadingGatePending(true)
                     launchGate(gateBook.id)
@@ -95,7 +96,7 @@ class ScreenTimeNudger @Inject constructor(
         if (now - lastGateLaunchAt < GATE_RELAUNCH_MS) return
         lastGateLaunchAt = now
         scope.launch {
-            val book = bookDao.latestPdfBook()
+            val book = forceReadBook()
             if (book == null) {
                 // Book got deleted — don't brick the phone over it
                 settings.setReadingGatePending(false)
@@ -104,6 +105,11 @@ class ScreenTimeNudger @Inject constructor(
             launchGate(book.id)
         }
     }
+
+    private suspend fun forceReadBook() = chooseForceReadBook(
+        settings.forceReadBookId.first()?.let { bookDao.get(it) },
+        bookDao.latestPdfBook()
+    )
 
     private fun launchGate(bookId: Long) {
         try {

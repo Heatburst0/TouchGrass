@@ -33,6 +33,10 @@ import androidx.lifecycle.lifecycleScope
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.rewards.RewardsManager
 import com.example.touchgrass.features.reading.ui.ReaderScreen
+import com.example.touchgrass.features.reading.data.BookRepository
+import com.example.touchgrass.features.reading.chooseForceReadBook
+import com.example.touchgrass.core.data.db.BookEntity
+import kotlinx.coroutines.flow.first
 import com.example.touchgrass.ui.theme.AmberWarn
 import com.example.touchgrass.ui.theme.DangerRedDeep
 import com.example.touchgrass.ui.theme.Ink
@@ -61,9 +65,53 @@ class ReadingGateActivity : ComponentActivity() {
     @Inject
     lateinit var rewards: RewardsManager
 
+    @Inject
+    lateinit var books: BookRepository
+
+    /**
+     * singleTask: a relaunch for a different book (e.g. the gate's book was removed or
+     * the force-read book changed) must rebuild the reader, whose ViewModel is bound
+     * to the old bookId — otherwise the gate stays stuck on "book was removed".
+     * recreate() would keep that ViewModel (it's treated like a rotation), so restart.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val oldId = this.intent?.getLongExtra("bookId", -1L)
+        val newId = intent.getLongExtra("bookId", -1L)
+        setIntent(intent)
+        if (newId != -1L && newId != oldId) {
+            finish()
+            startActivity(intent)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Watch independently of the reader so an already-missing book cannot trap the gate.
+        lifecycleScope.launch {
+            val bookId = intent.getLongExtra("bookId", -1L)
+            books.observeBook(bookId).collect { book ->
+                if (book == null) {
+                    val available = books.books.first().map { it.book }
+                    val chosenId = settings.forceReadBookId.first()
+                    val next = chooseForceReadBook(
+                        available.firstOrNull { it.id == chosenId },
+                        available.firstOrNull { it.type == BookEntity.TYPE_PDF }
+                    )
+                    if (next == null) {
+                        settings.setReadingGatePending(false)
+                        finish()
+                    } else if (settings.readingGatePending.first()) {
+                        // A new Activity also creates a new ReaderViewModel for this book.
+                        finish()
+                        startActivity(Intent(this@ReadingGateActivity, ReadingGateActivity::class.java)
+                            .putExtra("bookId", next.id))
+                    }
+                }
+            }
+        }
 
         setContent {
             TouchGrassTheme {
@@ -127,7 +175,7 @@ class ReadingGateActivity : ComponentActivity() {
 
                     // The actual reader (bookId arrives via intent extras)
                     Box(modifier = Modifier.weight(1f)) {
-                        ReaderScreen()
+                        ReaderScreen(inGate = true)
                     }
                 }
             }

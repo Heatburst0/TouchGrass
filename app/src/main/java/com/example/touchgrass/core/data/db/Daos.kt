@@ -21,6 +21,9 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE id = :id")
     suspend fun get(id: Long): BookEntity?
 
+    @Query("SELECT * FROM books WHERE id = :id")
+    fun observe(id: Long): Flow<BookEntity?>
+
     @Query(
         """
         SELECT b.*,

@@ -17,12 +17,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,34 +38,19 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.example.touchgrass.core.discipline.PlanField
-import com.example.touchgrass.features.weeklyplan.WeeklyPlanRepository
-import com.example.touchgrass.features.weeklyplan.WeeklyPlanState
 import com.example.touchgrass.features.weeklyplan.ui.LockMessageToast
 import com.example.touchgrass.features.weeklyplan.ui.WeeklyLockBadge
-import kotlinx.coroutines.flow.MutableStateFlow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.viewModelScope
-import com.example.touchgrass.core.data.SettingsRepository
-import com.example.touchgrass.core.rewards.RewardsManager
 import com.example.touchgrass.features.reading.ui.PointsChip
 import com.example.touchgrass.hasUsageAccess
-import com.example.touchgrass.ui.theme.AmberWarn
-import com.example.touchgrass.ui.theme.DangerRed
 import com.example.touchgrass.ui.theme.GrassGreen
 import com.example.touchgrass.ui.theme.Ink
 import com.example.touchgrass.ui.theme.InkBorder
-import com.example.touchgrass.ui.theme.InkElevated
 import com.example.touchgrass.ui.theme.TextPrimary
 import com.example.touchgrass.ui.theme.TextSecondary
-import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import javax.inject.Inject
 
 /**
  * Registry of productivity tools. Adding a tool = one entry here plus its route.
@@ -120,46 +102,6 @@ val PRODUCTIVITY_TOOLS = listOf(
     )
 )
 
-@HiltViewModel
-class ToolsHubViewModel @Inject constructor(
-    rewards: RewardsManager,
-    settings: SettingsRepository,
-    private val weeklyPlanRepo: WeeklyPlanRepository
-) : ViewModel() {
-    val points: StateFlow<Int> = rewards.pointsBalance
-
-    val forceReadEnabled: StateFlow<Boolean> = settings.readingGateEnabled
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
-
-    val nudgeIntervalMinutes: StateFlow<Int> = settings.nudgeIntervalMinutes
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsRepository.DEFAULT_NUDGE_MINUTES)
-
-    /** Weekly plan lock — drives the lock badge on the force-read controls. */
-    val weeklyPlan: StateFlow<WeeklyPlanState> = weeklyPlanRepo.state
-
-    /** Refused loosening while the weekly plan is locked, for a snackbar. */
-    val lockMessage = MutableStateFlow<String?>(null)
-
-    // Both go through the weekly plan (which also disarms an owed gate when turned off).
-    fun setForceRead(enabled: Boolean) {
-        viewModelScope.launch {
-            val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEnabled = enabled) }
-            if (result.refused.any { it == PlanField.FORCE_READ_ENABLED }) {
-                lockMessage.value = "Locked by your weekly plan — force read stays on until the lock ends."
-            }
-        }
-    }
-
-    fun setNudgeInterval(minutes: Int) {
-        viewModelScope.launch {
-            val result = weeklyPlanRepo.updateEffective { it.copy(forceReadEveryMin = minutes) }
-            if (result.refused.any { it == PlanField.FORCE_READ_INTERVAL }) {
-                lockMessage.value = "Locked by your weekly plan — you can shorten the interval, not lengthen it."
-            }
-        }
-    }
-}
-
 /** Interval choices offered in the UI: label -> minutes of watch time. */
 internal val NUDGE_INTERVAL_CHOICES = listOf("30m" to 30, "1h" to 60, "2h" to 120, "3h" to 180)
 
@@ -168,6 +110,8 @@ fun ToolsHubScreen(
     onOpenRoute: (String) -> Unit,
     viewModel: ToolsHubViewModel = hiltViewModel()
 ) {
+    val pdfBooks by viewModel.pdfBooks.collectAsState()
+    val chosenBookId by viewModel.forceReadBookId.collectAsState()
     val points by viewModel.points.collectAsState()
     val forceRead by viewModel.forceReadEnabled.collectAsState()
     val nudgeInterval by viewModel.nudgeIntervalMinutes.collectAsState()
@@ -270,43 +214,14 @@ fun ToolsHubScreen(
                             }
                         }
                         Spacer(Modifier.height(12.dp))
-                        // Force-read mode: PDF takes over the screen instead of a notification
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Ink)
-                                .border(1.dp, InkBorder, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = "Force-read mode",
-                                    color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Your PDF takes over the screen; watching stays blocked until you verify 1 page",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Switch(
-                                checked = forceRead,
-                                onCheckedChange = viewModel::setForceRead,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Ink,
-                                    checkedTrackColor = GrassGreen,
-                                    uncheckedThumbColor = TextSecondary,
-                                    uncheckedTrackColor = InkBorder
-                                )
-                            )
-                        }
+                        ForceReadCard(
+                            enabled = forceRead,
+                            books = pdfBooks,
+                            chosenId = chosenBookId,
+                            onEnabledChange = viewModel::setForceRead,
+                            onChoose = viewModel::chooseBook,
+                            onOpenLibrary = { onOpenRoute("library") }
+                        )
                         Spacer(Modifier.height(8.dp))
                         PermissionRow(
                             label = "Usage access",
@@ -334,88 +249,5 @@ fun ToolsHubScreen(
                 } else null
             )
         }
-    }
-}
-
-@Composable
-private fun ToolCard(
-    tool: ProductivityTool,
-    onClick: () -> Unit,
-    extraContent: (@Composable () -> Unit)? = null
-) {
-    val shape = RoundedCornerShape(18.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(if (tool.comingSoon) InkElevated.copy(alpha = 0.55f) else InkElevated)
-            .border(1.dp, InkBorder, shape)
-            .clickable(enabled = tool.route != null, onClick = onClick)
-            .padding(18.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = tool.title,
-                color = if (tool.comingSoon) TextSecondary else TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            when {
-                tool.comingSoon -> Tag("SOON", TextSecondary)
-                tool.route != null -> Text(text = ">", color = TextSecondary, fontSize = 18.sp)
-                else -> Tag("ACTIVE", GrassGreen)
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = tool.description,
-            color = TextSecondary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp
-        )
-        extraContent?.invoke()
-    }
-}
-
-@Composable
-private fun Tag(text: String, color: androidx.compose.ui.graphics.Color) {
-    Text(
-        text = text,
-        color = color,
-        fontSize = 10.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 1.sp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = 0.12f))
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-    )
-}
-
-@Composable
-private fun PermissionRow(label: String, granted: Boolean, onClick: () -> Unit) {
-    val color = if (granted) GrassGreen else DangerRed
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(Ink)
-            .border(1.dp, InkBorder, RoundedCornerShape(12.dp))
-            .clickable(enabled = !granted, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(text = label, color = TextPrimary, fontSize = 13.sp)
-        Text(
-            text = if (granted) "Granted" else "Grant",
-            color = if (granted) color else AmberWarn,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold
-        )
     }
 }
