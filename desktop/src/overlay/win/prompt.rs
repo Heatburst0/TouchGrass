@@ -37,10 +37,10 @@ fn buttons(scale: i32) -> [(RECT, CountdownAction); 3] {
         (rect(152, 280), CountdownAction::Dismiss),
         (
             RECT {
-                left: 350 * scale / 100,
-                top: 0,
-                right: 380 * scale / 100,
-                bottom: 24 * scale / 100,
+                left: 296 * scale / 100,
+                top: 80 * scale / 100,
+                right: 364 * scale / 100,
+                bottom: 112 * scale / 100,
             },
             CountdownAction::Hide,
         ),
@@ -114,6 +114,7 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
                 }
                 if action != CountdownAction::Hide {
                     s.countdown = None;
+                    s.monitor_window = 0;
                 }
                 drop(s);
                 match action {
@@ -125,7 +126,19 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
                         &crate::overlay::skip_text(&info.label),
                         Tone::Warn,
                     ),
-                    CountdownAction::Hide => {}
+                    CountdownAction::Hide => {
+                        if let Some((_, _, remain)) = crate::overlay::pending() {
+                            crate::overlay::banner(
+                                &format!(
+                                    "Hidden · focus still starts in {}:{:02} · skip from the tray",
+                                    remain / 60,
+                                    remain % 60
+                                ),
+                                "",
+                                Tone::Warn,
+                            );
+                        }
+                    }
                 }
                 ShowWindow(hwnd, SW_HIDE);
                 super::tick();
@@ -160,11 +173,21 @@ pub(super) unsafe fn tick() {
         if warn {
             s.suppressed_warned = true;
         }
-        warn
+        warn.then(|| {
+            s.countdown.as_ref().map_or(0, |c| {
+                c.ends_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+            })
+        })
     };
-    if warning {
+    if let Some(remain) = warning {
         crate::overlay::banner(
-            "Auto-focus starts in 0:30 · skip from the tray",
+            &format!(
+                "Auto-focus starts in {}:{:02} · skip from the tray",
+                remain / 60,
+                remain % 60
+            ),
             "",
             Tone::Warn,
         );
@@ -264,19 +287,16 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
     text(hdc, &options, line(40, 58), 11, FW_NORMAL, TEXT, DT_LEFT);
     text(
         hdc,
-        &format!(
-            "Counts while you work in {} · pauses when you switch away",
-            c.info.app_name
-        ),
+        &format!("Counts while {} is in front", c.info.app_name),
         line(58, 78),
         10,
         FW_NORMAL,
         MUTED,
-        DT_LEFT | DT_WORDBREAK,
+        DT_LEFT,
     );
     text(
         hdc,
-        "Off until you’re away 15 min · Edit in the TouchGrass phone app",
+        "Skip pauses auto-focus until you take a 15-min break",
         line(112, 128),
         9,
         FW_NORMAL,
@@ -287,7 +307,7 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
     for (r, action) in buttons(px(100)) {
         let highlighted = hover == Some(action);
         let (label, color) = match action {
-            CountdownAction::Hide => ("×", MUTED),
+            CountdownAction::Hide => ("Hide", MUTED),
             CountdownAction::StartNow => {
                 fill(
                     hdc,

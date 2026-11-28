@@ -179,6 +179,8 @@ fn focus_cmd(minutes: i64, cycles: i64, break_min: i64, block_sites: bool) -> Re
     sb.upsert_device(&device_id, &hostname())?;
     let p = resolve_policy(&sb, &cfg);
     let scfg = SessionConfig {
+        strict: false,
+        remote_start: None,
         focus_min: minutes.max(1),
         break_min: break_min.max(0),
         cycles: cycles.max(1),

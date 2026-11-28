@@ -58,9 +58,9 @@ class FocusSessionManager @Inject constructor(
     val remoteMessage = MutableStateFlow<String?>(null)
     val joinedLabel = MutableStateFlow<String?>(null)
 
-    fun endedFromLaptop() {
+    fun endedFromLaptop(expectedStartAt: Long) {
         scope.launch {
-            currentActive()?.let { active ->
+            currentActive()?.takeIf { it.startAt == expectedStartAt && !it.config.strict }?.let { active ->
                 val done = focusedMinutesAt(active, System.currentTimeMillis())
                 settleInternal(active, clear = true)
                 joinedLabel.value = null
@@ -128,7 +128,12 @@ class FocusSessionManager @Inject constructor(
 
     /** User ended the session (non-strict). Records it (early or complete) and clears. */
     fun endEarly() {
-        scope.launch { currentActive()?.let { settleInternal(it, clear = true) }; joinedLabel.value = null }
+        scope.launch {
+            currentActive()?.takeIf { !it.config.strict }?.let {
+                settleInternal(it, clear = true)
+                joinedLabel.value = null
+            }
+        }
     }
 
     /** "New session" after a completed run — just drop the finished session to idle. */
@@ -136,7 +141,7 @@ class FocusSessionManager @Inject constructor(
         scope.launch {
             scheduler.cancel()
             notifier.cancel(Notifier.Ids.FOCUS_ONGOING)
-            activeSessions.clear()
+            currentActive()?.let { activeSessions.clear(it.startAt) }
             settings.setActiveFocusJson("")
         }
     }
@@ -192,7 +197,7 @@ class FocusSessionManager @Inject constructor(
         }
         notifier.cancel(Notifier.Ids.FOCUS_ONGOING)
         scheduler.cancel()
-        activeSessions.clear()
+        activeSessions.clear(active.startAt)
         if (clear) settings.setActiveFocusJson("")
     }
 

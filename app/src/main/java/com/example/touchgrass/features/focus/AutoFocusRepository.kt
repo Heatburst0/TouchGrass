@@ -61,6 +61,7 @@ data class LaptopSessionStatus(val label: String, val endMs: Long)
 private data class AutoLiveSession(
     val active: Boolean = false,
     val started_at: String? = null,
+    val origin_device_id: String? = null,
     val config: JsonObject = JsonObject(emptyMap())
 )
 
@@ -72,7 +73,7 @@ class AutoFocusRepository @Inject constructor(
     private val lock = Mutex()
     private var skipOwner: String? = null
     private val pendingSkips = mutableSetOf<Pair<String, String>>()
-    private val _skipConfirmed = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private val _skipConfirmed = MutableSharedFlow<String>(extraBufferCapacity = 1)
     val skipConfirmed = _skipConfirmed.asSharedFlow()
     private val _countdowns = MutableStateFlow<List<LaptopCountdown>>(emptyList())
     val countdowns = _countdowns.asStateFlow()
@@ -170,8 +171,17 @@ class AutoFocusRepository @Inject constructor(
             }
             val keys = rows.map { it.deviceId to it.shownAt }.toSet()
             val removed = pendingSkips - keys
-            if (removed.isNotEmpty() && _laptopSession.value?.let { it.endMs > after } != true) {
-                _skipConfirmed.tryEmit(Unit)
+            if (removed.isNotEmpty()) {
+                // Read after the countdown snapshot: the laptop may have started between reads.
+                // If this fails, keep pending skips for the next refresh instead of claiming success.
+                val live = supabase.from("active_sessions").select().decodeList<AutoLiveSession>().firstOrNull()
+                val started = live?.started_at?.let(::parseInstant)
+                val tooLate = live?.active == true && removed.any { (device, shown) ->
+                    device == live.origin_device_id && parseInstant(shown)?.let { started?.isBefore(it) == false } == true
+                }
+                _skipConfirmed.tryEmit(if (tooLate)
+                    "Too late — focus already started on your laptop. End it from the laptop tray."
+                else "Skipped on your laptop")
             }
             pendingSkips.removeAll(removed)
             _countdowns.value = rows

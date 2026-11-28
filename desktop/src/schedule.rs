@@ -132,8 +132,15 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         if let Some(target) = requested {
             overlay::countdown(None);
             countdown.clear();
-            countdown_sync.update(&sb, None, false);
-            if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus, false) {
+            if start_auto_session(
+                &sb,
+                &device_id,
+                &target,
+                &policy,
+                &mut autofocus,
+                false,
+                || countdown_sync.update(&sb, None, false),
+            ) {
                 autofocus.session_finished(started.elapsed().as_secs() as i64);
                 tracker = Tracker::new();
                 last_sample = Instant::now();
@@ -234,7 +241,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                     {
                         handled_live = a.started_at.clone();
                         println!("Joining a live focus session started on another device…");
-                        let scfg = session_from_config(&a.config, &policy);
+                        let mut scfg = session_from_config(&a.config, &policy);
+                        scfg.remote_start = a.started_at.clone();
                         overlay::countdown(None);
                         if let Err(e) = run_session(&sb, &device_id, &scfg) {
                             eprintln!("live session failed: {e}");
@@ -272,6 +280,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         sched.title.clone()
                     };
                     let scfg = SessionConfig {
+                        strict: false,
+                        remote_start: None,
                         focus_min: sched.focus_block_min.max(1),
                         break_min: sched.break_min.max(0),
                         cycles: sched.cycles.max(1),
@@ -342,9 +352,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 continue;
             }
             countdown.clear();
-            countdown_sync.update(&sb, None, false);
             overlay::countdown(None);
             if !ready {
+                countdown_sync.update(&sb, None, false);
                 autofocus.defer(&target.id);
                 if live_session && autofocus.notify_waiting(&target.id) {
                     overlay::banner(
@@ -360,6 +370,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 &policy,
                 &mut autofocus,
                 late_action != Some(overlay::CountdownAction::StartNow),
+                || countdown_sync.update(&sb, None, false),
             ) {
                 autofocus.session_finished(started.elapsed().as_secs() as i64);
                 tracker = Tracker::new();
@@ -427,6 +438,11 @@ fn session_from_config(config: &serde_json::Value, p: &Policy) -> SessionConfig 
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     SessionConfig {
+        strict: config
+            .get("strict")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        remote_start: None,
         focus_min: get("focusBlockMin", 25).max(1),
         break_min: get("breakMin", 5).max(0),
         cycles: get("cycles", 1).max(1),

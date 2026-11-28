@@ -3,6 +3,8 @@ use super::*;
 #[test]
 fn auto_broadcast_preserves_session_options_and_attribution() {
     let cfg = SessionConfig {
+        strict: false,
+        remote_start: None,
         focus_min: 50,
         break_min: 0,
         cycles: 1,
@@ -21,7 +23,7 @@ fn auto_broadcast_preserves_session_options_and_attribution() {
         broadcast_config(&cfg),
         json!({
             "focusBlockMin": 50, "breakMin": 0, "cycles": 1,
-            "blockSites": true, "blockPhone": true,
+            "blockSites": true, "blockPhone": true, "strict": false,
             "source": "AUTO", "label": "Build TouchGrass",
         })
     );
@@ -30,11 +32,16 @@ fn auto_broadcast_preserves_session_options_and_attribution() {
 #[test]
 fn local_auto_ignores_stale_inactive_row_until_shared_activity() {
     let mut observed = false;
-    assert!(!remote_stop_requested(false, &mut observed));
-    assert!(!remote_stop_requested(true, &mut observed));
-    assert!(remote_stop_requested(false, &mut observed));
+    assert!(!remote_stop_requested(false, true, &mut observed));
+    assert!(!remote_stop_requested(true, true, &mut observed));
+    assert!(remote_stop_requested(false, true, &mut observed));
+    assert!(!remote_stop_requested(false, false, &mut observed));
+    assert!(same_start(
+        Some("2026-01-01T00:00:00Z"),
+        "2026-01-01T00:00:00+00:00"
+    ));
     // Joined and broadcast sessions already know the shared session exists.
-    assert!(remote_stop_requested(false, &mut true));
+    assert!(remote_stop_requested(false, true, &mut true));
 }
 
 #[test]

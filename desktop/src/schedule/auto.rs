@@ -52,6 +52,7 @@ pub(super) fn start_auto_session(
     policy: &Policy,
     autofocus: &mut AutoFocus,
     mut natural: bool,
+    clear_countdown: impl FnOnce(),
 ) -> bool {
     overlay::banner("Starting focus…", "", overlay::Tone::Good);
     // Only a confirmed live session defers; offline laptops enforce locally.
@@ -63,6 +64,7 @@ pub(super) fn start_auto_session(
                 "",
                 overlay::Tone::Warn,
             );
+            clear_countdown();
             return false;
         }
         Err(e) => {
@@ -88,6 +90,7 @@ pub(super) fn start_auto_session(
             &overlay::skip_text(&target_label(target)),
             overlay::Tone::Warn,
         );
+        clear_countdown();
         return false;
     }
     overlay::countdown(None);
@@ -97,6 +100,7 @@ pub(super) fn start_auto_session(
         scfg.auto_threshold_min = Some(target.auto_focus_after_min.max(1));
     }
     if let Err(e) = crate::focus::run_session_started(sb, device_id, &scfg, true, || {
+        clear_countdown();
         crate::countdown::event(
             sb,
             device_id,
@@ -116,6 +120,8 @@ pub(super) fn start_auto_session(
 /// Auto-focus uses the desktop policy and optionally broadcasts to the phone.
 pub(super) fn auto_session_config(target: &WorkTarget, policy: &Policy) -> SessionConfig {
     SessionConfig {
+        strict: false,
+        remote_start: None,
         focus_min: target.focus_min.clamp(5, 240),
         break_min: 0,
         cycles: 1,

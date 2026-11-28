@@ -32,8 +32,8 @@ internal fun LaptopCountdownCard(row: LaptopCountdown, nowMs: Long, skipping: Bo
             Text("Auto-focus starting on ${row.deviceName ?: "your laptop"}", color = TextPrimary, fontSize = 14.sp)
             Text(text, modifier = Modifier.semantics { contentDescription = countdownDescription(row, nowMs) }, color = TextPrimary, fontSize = 40.sp, fontWeight = FontWeight.Black)
             Text("${row.label} · ${row.focusMin} min", color = TextSecondary, fontSize = 13.sp)
-            if (quiet) Text("Laptop went quiet — this may not start", color = TextSecondary, fontSize = 13.sp)
-            else Button(
+            if (quiet) Text("Laptop hasn't checked in for a bit · Skip applies when it's back", color = TextSecondary, fontSize = 13.sp)
+            Button(
                 onClick = onSkip,
                 enabled = !skipping,
                 modifier = Modifier.fillMaxWidth().height(48.dp),

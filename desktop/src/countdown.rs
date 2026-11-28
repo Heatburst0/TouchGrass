@@ -185,21 +185,8 @@ impl Sync {
     }
 }
 
-pub fn event(sb: &Supabase, device: &str, target: &WorkTarget, kind: &'static str) {
-    let (sb, device, target) = (sb.clone(), device.to_owned(), target.clone());
-    // The worker retains failed events in memory and retries with capped backoff.
-    std::thread::spawn(move || {
-        let mut retry = 1;
-        loop {
-            match sb.autofocus_event(&device, &target, kind) {
-                Ok(()) => break,
-                Err(e) => eprintln!("auto-focus event queued: {e}"),
-            }
-            std::thread::sleep(Duration::from_secs(retry));
-            retry = (retry * 2).min(60);
-        }
-    });
-}
+mod events;
+pub use events::event;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -278,12 +278,27 @@ impl Supabase {
         Ok(rows.into_iter().next())
     }
 
-    pub fn autofocus_event(&self, device: &str, target: &WorkTarget, kind: &str) -> Result<()> {
-        self.insert(
-            "autofocus_events",
-            &json!({"device_id": device,
-            "target_id": target.id, "label": target.label, "kind": kind}),
-        )
+    pub fn autofocus_event(
+        &self,
+        device: &str,
+        target: &WorkTarget,
+        kind: &str,
+        client_id: &str,
+    ) -> Result<()> {
+        self.http
+            .post(format!(
+                "{}/rest/v1/autofocus_events?on_conflict=client_id",
+                self.url
+            ))
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", self.access()?))
+            .header("Prefer", "resolution=ignore-duplicates")
+            .timeout(std::time::Duration::from_secs(20))
+            .json(&json!({"device_id": device, "target_id": target.id,
+                "label": target.label, "kind": kind, "client_id": client_id}))
+            .send()?
+            .error_for_status()?;
+        Ok(())
     }
 
     pub fn list_schedules(&self) -> Result<Vec<RemoteSchedule>> {
@@ -384,8 +399,17 @@ impl Supabase {
         )
     }
 
-    pub fn clear_active_session(&self) -> Result<()> {
-        self.insert("active_sessions", &json!({ "active": false }))
+    pub fn clear_active_session(&self, started: &str, origin: Option<&str>) -> Result<()> {
+        let request = self
+            .http
+            .patch(format!("{}/rest/v1/active_sessions", self.url))
+            .query(&crate::focus::ownership::clear_filters(started, origin));
+        let response = request
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", self.access()?))
+            .json(&json!({"active": false}))
+            .send()?;
+        expect_ok(response, "clear owned session")
     }
 }
 

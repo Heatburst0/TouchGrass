@@ -4,13 +4,14 @@ use crate::supabase::{RemoteDeviceEvent, RemoteFocusSession, Supabase};
 use crate::tracker::Tracker;
 use crate::{enforce, hosts, notify, project, usage};
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct SessionConfig {
+    pub strict: bool,
+    pub remote_start: Option<String>,
     pub focus_min: i64,
     pub break_min: i64,
     pub cycles: i64,
@@ -26,21 +27,9 @@ pub struct SessionConfig {
     pub auto_threshold_min: Option<i64>,
 }
 
-const IDLE: u8 = 0;
-const RUNNING: u8 = 1;
-const END_REQUESTED: u8 = 2;
-static SESSION_STATE: AtomicU8 = AtomicU8::new(IDLE);
-pub fn is_running() -> bool {
-    SESSION_STATE.load(Ordering::SeqCst) != IDLE
-}
-pub fn request_end() {
-    if SESSION_STATE
-        .compare_exchange(RUNNING, END_REQUESTED, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        realtime::publish([Event::EndFocus]);
-    }
-}
+mod control;
+pub(crate) mod ownership;
+pub use control::{is_running, request_end, session_id, strict_session};
 
 const SAMPLE_SECS: i64 = 5;
 const REMOTE_CHECK_SECS: i64 = 15; // how often to re-check the shared active_sessions row
@@ -52,7 +41,7 @@ fn broadcast_config(cfg: &SessionConfig) -> serde_json::Value {
     let mut config = json!({
         "focusBlockMin": cfg.focus_min, "breakMin": cfg.break_min,
         "cycles": cfg.cycles, "blockSites": cfg.block_sites,
-        "blockPhone": cfg.broadcast,
+        "blockPhone": cfg.broadcast, "strict": cfg.strict,
     });
     if let Some(label) = &cfg.label {
         config["label"] = json!(label);
@@ -114,9 +103,18 @@ fn finished_with_other_device(remaining_secs: i64) -> bool {
 }
 
 const NATURAL_END_SLACK_SECS: i64 = 120;
+fn same_start(remote: Option<&str>, local: &str) -> bool {
+    remote
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .zip(chrono::DateTime::parse_from_rfc3339(local).ok())
+        .is_some_and(|(a, b)| a == b)
+}
 
 /// A local-only auto session must not stop on a stale inactive shared row.
-fn remote_stop_requested(active: bool, observed_active: &mut bool) -> bool {
+fn remote_stop_requested(active: bool, same_start: bool, observed_active: &mut bool) -> bool {
+    if !same_start {
+        return false;
+    }
     if active {
         *observed_active = true;
         false
@@ -132,6 +130,7 @@ struct RemoteStop {
     observed_active: bool,
     deferred: Vec<Event>,
     local_end: bool,
+    started: String,
 }
 
 impl RemoteStop {
@@ -139,7 +138,7 @@ impl RemoteStop {
         let interval = Duration::from_secs(SAMPLE_SECS as u64);
         let started = Instant::now();
         loop {
-            if SESSION_STATE.load(Ordering::SeqCst) == END_REQUESTED {
+            if control::end_requested() {
                 self.local_end = true;
                 return true;
             }
@@ -163,7 +162,11 @@ impl RemoteStop {
             {
                 self.last_check = Instant::now();
                 if let Ok(Some(session)) = sb.get_active_session() {
-                    if remote_stop_requested(session.active, &mut self.observed_active) {
+                    if remote_stop_requested(
+                        session.active,
+                        same_start(session.started_at.as_deref(), &self.started),
+                        &mut self.observed_active,
+                    ) {
                         println!("Focus session ended from another device — stopping.");
                         return true;
                     }
@@ -221,7 +224,7 @@ fn should_announce(last: Option<Instant>, now: Instant) -> bool {
 struct SessionGuard;
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        SESSION_STATE.store(IDLE, Ordering::SeqCst);
+        control::finish();
         hosts::clear();
         overlay::clear_hud();
     }
@@ -263,7 +266,12 @@ pub fn run_session_started(
 
     hosts::clear(); // remove any stale block first
     while overlay::take_countdown_action().is_some() {}
-    SESSION_STATE.store(RUNNING, Ordering::SeqCst);
+    let started = Utc::now().trunc_subsecs(3);
+    let shared_start = cfg
+        .remote_start
+        .clone()
+        .unwrap_or_else(|| started.to_rfc3339());
+    control::start(shared_start.clone(), cfg.strict);
     let _session_guard = SessionGuard; // clears the block + HUD on any exit (incl. panic)
     let sites_blocked = cfg.block_sites && !cfg.blocked_sites.is_empty();
     // The hosts block doesn't reach a tab that's already open (live connections, the
@@ -275,12 +283,11 @@ pub fn run_session_started(
         }
     }
 
-    on_started();
-    let started = Utc::now();
     let broadcast_active = (cfg.broadcast || publish_status)
         && sb
             .set_active_session(&started.to_rfc3339(), device_id, broadcast_config(cfg))
             .is_ok();
+    on_started();
 
     overlay::set_session(
         cfg.label.as_deref().unwrap_or("Focus"),
@@ -332,6 +339,7 @@ pub fn run_session_started(
         observed_active: broadcast_active || cfg.source.as_deref() != Some("AUTO"),
         deferred: Vec::new(),
         local_end: false,
+        started: shared_start.clone(),
     };
     let mut last_usage_flush = Instant::now();
 
@@ -451,11 +459,14 @@ pub fn run_session_started(
         }
     }
 
-    SESSION_STATE.store(IDLE, Ordering::SeqCst);
+    control::finish();
     hosts::clear();
     overlay::clear_hud();
     if cfg.broadcast || publish_status || (remote.local_end && cfg.watch_remote_stop) {
-        let _ = sb.clear_active_session();
+        let _ = sb.clear_active_session(
+            &shared_start,
+            (cfg.remote_start.is_none()).then_some(device_id),
+        );
     }
 
     usage::flush(sb, device_id);
@@ -474,7 +485,7 @@ pub fn run_session_started(
         active_min: focused_min,
         cycles: cfg.cycles,
         violations,
-        strict: false,
+        strict: cfg.strict,
         outcome: outcome.into(),
         config: json!({ "allowed": cfg.allowed_apps, "apps": by_app, "offTask": off_app }),
     });

@@ -39,6 +39,7 @@ class FocusSessionBroadcast @Inject constructor(
                     put("breakMin", config.breakMin)
                     put("cycles", config.cycles)
                     put("blockSites", blockSites)
+                    put("strict", config.strict)
                 })
             )
         } catch (e: Exception) {

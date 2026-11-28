@@ -43,7 +43,8 @@ data class LiveSession(
     val focusMin: Int,
     val breakMin: Int,
     val cycles: Int,
-    val label: String?
+    val label: String?,
+    val strict: Boolean = false
 ) {
     /** When the session naturally ends (null if it hasn't started). */
     val endMs: Long? get() = startMs?.let { it + (cycles * focusMin + (cycles - 1) * breakMin) * 60_000L }
@@ -71,7 +72,8 @@ object JoinDecision {
         joinedStartMs: Long?,
         localStartAt: Long?,
         localRemainingMs: Long,
-        now: Long
+        now: Long,
+        localStrict: Boolean = false
     ): Action {
         val elsewhere = live?.takeIf { it.active && it.startMs != null && it.originDeviceId != myDeviceId }
         val stillWorthJoining = elsewhere?.endMs?.let { now < it - NATURAL_END_SLACK_MS } == true
@@ -80,10 +82,10 @@ object JoinDecision {
             elsewhere != null && elsewhere.blockPhone && elsewhere.startMs != joinedStartMs &&
                 localStartAt == null && stillWorthJoining -> Action.Join(elsewhere)
             // The laptop ended the session we joined: stop too, unless we're about to finish anyway.
-            elsewhere?.startMs != joinedStartMs && runningOurJoin &&
+            !localStrict && elsewhere?.startMs != joinedStartMs && runningOurJoin &&
                 localRemainingMs > NATURAL_END_SLACK_MS -> Action.EndEarly
             // A phone-origin session joined by the laptop can also be ended there.
-            !runningOurJoin && localStartAt != null && live?.active == false &&
+            !localStrict && !runningOurJoin && localStartAt != null && live?.active == false &&
                 live.startMs == localStartAt -> Action.EndEarly
             else -> Action.None
         }
@@ -164,13 +166,14 @@ class RemoteSessionJoiner @Inject constructor(
                 joinedStartMs = joinedStartMs,
                 localStartAt = local?.startAt,
                 localRemainingMs = local?.let { it.endAt - now } ?: 0,
-                now = now
+                now = now,
+                localStrict = local?.config?.strict == true
             )
             when (action) {
                 is JoinDecision.Action.Join -> join(action.session)
                 JoinDecision.Action.EndEarly -> {
                     Timber.tag("Focus").i("Laptop ended the joined session — ending here too")
-                    manager.endedFromLaptop()
+                    local?.startAt?.let(manager::endedFromLaptop)
                 }
                 JoinDecision.Action.None -> Unit
             }
@@ -190,6 +193,7 @@ class RemoteSessionJoiner @Inject constructor(
                 focusBlockMin = live.focusMin,
                 breakMin = live.breakMin,
                 cycles = live.cycles,
+                strict = live.strict,
                 blockedPackages = blocked
             ),
             syncToLaptop = false, // it's the laptop's session; don't re-broadcast
@@ -233,7 +237,8 @@ class RemoteSessionJoiner @Inject constructor(
             focusMin = int("focusBlockMin", 25).coerceIn(1, 240),
             breakMin = int("breakMin", 0).coerceIn(0, 60),
             cycles = int("cycles", 1).coerceIn(1, 12),
-            label = config["label"]?.jsonPrimitive?.content
+            label = config["label"]?.jsonPrimitive?.content,
+            strict = config["strict"]?.jsonPrimitive?.booleanOrNull ?: false
         )
     }
 }

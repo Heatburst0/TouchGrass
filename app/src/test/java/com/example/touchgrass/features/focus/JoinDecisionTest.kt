@@ -4,6 +4,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class JoinDecisionTest {
+    @Test
+    fun strict_local_session_never_ends_from_remote_clear() {
+        for (joined in listOf<Long?>(null, start)) {
+            for (row in listOf(null, live(active = false), live(startMs = start + minute))) {
+                assertEquals(JoinDecision.Action.None, JoinDecision.decide(
+                    row, me, joined, start, 600_000, start + minute, localStrict = true
+                ))
+            }
+        }
+    }
+
 
     private val me = "phone-1"
     private val laptop = "laptop-1"

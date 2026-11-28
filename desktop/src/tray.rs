@@ -75,6 +75,8 @@ pub fn run(cfg: Config) -> Result<()> {
     let stop_id = stop.id().clone();
     let menu_rx = MenuEvent::receiver();
 
+    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<(String, bool)>();
+    let mut confirming = false;
     let mut stop_requested = false;
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -90,8 +92,17 @@ pub fn run(cfg: Config) -> Result<()> {
             DispatchMessageW(&msg);
         }
         let running = crate::focus::is_running();
-        end_focus.set_enabled(running);
-        end_focus.set_text(if running {
+        while let Ok((id, yes)) = answers_rx.try_recv() {
+            confirming = false;
+            if yes {
+                crate::focus::request_end(&id);
+            }
+        }
+        let strict = crate::focus::strict_session();
+        end_focus.set_enabled(running && !strict && !confirming);
+        end_focus.set_text(if running && strict {
+            "Strict session · can't end early".into()
+        } else if running {
             format!(
                 "End focus early · {} min left",
                 crate::overlay::minutes_left()
@@ -105,28 +116,38 @@ pub fn run(cfg: Config) -> Result<()> {
                 stop_requested = true;
                 break;
             } else if event.id == end_focus_id {
-                let body = format!(
-                    "End focus now? {} min left. This counts as ended early on all devices.",
-                    crate::overlay::minutes_left()
-                );
-                let wide = |s: &str| {
-                    s.encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect::<Vec<_>>()
-                };
-                let answer = unsafe {
-                    winapi::um::winuser::MessageBoxW(
-                        std::ptr::null_mut(),
-                        wide(&body).as_ptr(),
-                        wide("End focus early…").as_ptr(),
-                        winapi::um::winuser::MB_YESNO
-                            | winapi::um::winuser::MB_ICONQUESTION
-                            | winapi::um::winuser::MB_DEFBUTTON2,
-                    )
-                };
-                if answer == winapi::um::winuser::IDYES {
-                    crate::focus::request_end();
+                if confirming || crate::focus::strict_session() {
+                    continue;
                 }
+                let Some(id) = crate::focus::session_id() else {
+                    continue;
+                };
+                confirming = true;
+                let tx = answers_tx.clone();
+                thread::spawn(move || {
+                    let body = format!(
+                        "End focus now? {} min left. This counts as ended early on all devices.",
+                        crate::overlay::minutes_left()
+                    );
+                    let wide = |s: &str| {
+                        s.encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect::<Vec<_>>()
+                    };
+                    let answer = unsafe {
+                        winapi::um::winuser::MessageBoxW(
+                            std::ptr::null_mut(),
+                            wide(&body).as_ptr(),
+                            wide("End focus early…").as_ptr(),
+                            winapi::um::winuser::MB_SETFOREGROUND
+                                | winapi::um::winuser::MB_TOPMOST
+                                | winapi::um::winuser::MB_YESNO
+                                | winapi::um::winuser::MB_ICONQUESTION
+                                | winapi::um::winuser::MB_DEFBUTTON2,
+                        )
+                    };
+                    let _ = tx.send((id, answer == winapi::um::winuser::IDYES));
+                });
             } else if event.id == skip_id {
                 crate::overlay::skip_pending();
             } else if event.id == status_id {

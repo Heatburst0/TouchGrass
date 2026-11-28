@@ -213,7 +213,7 @@ fun FocusScreen(
                 FocusPhase.Done -> DoneCard(violations = viewModel.violations, onClear = { viewModel.clearToIdle() })
             }
 
-            laptopSession?.takeIf { now < it.endMs }?.let { session ->
+            laptopSession?.takeIf { now < it.endMs && !(joinedLabel != null && sessionRunning) }?.let { session ->
                 val ends = java.time.Instant.ofEpochMilli(session.endMs).atZone(java.time.ZoneId.systemDefault())
                     .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
                 Text("Focus running on your laptop · ${session.label} · ends $ends", color = TextSecondary, fontSize = 13.sp)

@@ -156,7 +156,7 @@ class FocusViewModel @Inject constructor(
     val apps = MutableStateFlow<List<AppInfo>>(emptyList())
 
     init {
-        viewModelScope.launch { autoFocus.skipConfirmed.collect { countdownError.value = "Skipped on your laptop" } }
+        viewModelScope.launch { autoFocus.skipConfirmed.collect { countdownError.value = it } }
         viewModelScope.launch {
             laptopCountdowns.collect { rows ->
                 val keys = rows.map { it.deviceId to it.shownAt }.toSet()

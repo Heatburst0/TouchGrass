@@ -60,6 +60,7 @@ pub fn countdown(info: Option<CountdownInfo>) {
     }
     if info.is_none() {
         s.countdown_history = None;
+        s.monitor_window = 0;
     }
     s.countdown = info.map(|info| {
         let proposed = info.sampled_at + Duration::from_secs(info.remaining_secs.max(0) as u64);
@@ -101,6 +102,7 @@ pub fn pending() -> Option<(String, String, i64)> {
 pub fn skip_pending() {
     let mut s = state();
     if let Some(c) = s.countdown.take() {
+        s.monitor_window = 0;
         s.countdown_actions
             .push_back((c.info.target_id, CountdownAction::Dismiss));
     }
@@ -152,6 +154,7 @@ pub fn minutes_left() -> u64 {
 
 pub fn reset_countdown() {
     let mut s = state();
+    s.monitor_window = 0;
     s.countdown = None;
     s.countdown_history = None;
     s.last_target = None;
@@ -164,8 +167,8 @@ pub fn take_countdown_action() -> Option<(String, CountdownAction)> {
     state().countdown_actions.pop_front()
 }
 
-pub fn skip_text(label: &str) -> String {
-    format!("Auto-focus for {label} is off until you take a 15-min break.")
+pub fn skip_text(_label: &str) -> String {
+    "Skip pauses auto-focus until you take a 15-min break".into()
 }
 
 /// Capture the foreground identity alongside an activity sample.
@@ -239,6 +242,7 @@ pub fn phase(focus: bool, cycle: i64, cycles: i64, secs: i64) {
         .hud
         .as_ref()
         .map_or((0, 0), |h| (h.productive_secs, h.off_task_secs));
+    s.monitor_window = 0;
     s.countdown = None;
     s.countdown_history = None;
     s.countdown_actions.clear();
@@ -269,6 +273,7 @@ pub fn stats(productive_secs: i64, off_task_secs: i64) {
 /// Hide the corner timer (session over).
 pub fn clear_hud() {
     let mut s = state();
+    s.monitor_window = 0;
     s.hud = None;
     s.session_end = None;
     s.countdown_actions.clear();

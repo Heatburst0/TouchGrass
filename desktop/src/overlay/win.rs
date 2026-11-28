@@ -322,7 +322,7 @@ unsafe fn tick() {
 unsafe fn active_work_area() -> RECT {
     use winapi::um::winuser::{
         GetForegroundWindow, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTOPRIMARY,
     };
     let remembered = state().monitor_window;
     let window = if remembered == 0 {
@@ -333,7 +333,7 @@ unsafe fn active_work_area() -> RECT {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(
-        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+        MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY),
         &mut info,
     ) != 0
     {
