@@ -10,14 +10,30 @@ data class LaptopCountdown(
     val endsAtMs: Long,
     val label: String,
     val focusMin: Int,
-    val skipRequested: Boolean = false
+    val skipRequested: Boolean = false,
+    val aliveAtMs: Long = Long.MAX_VALUE,
+    val deviceName: String? = null
 )
 
 /** Null hides expired rows, including countdowns left behind by an offline agent. */
 fun countdownText(row: LaptopCountdown, nowMs: Long): String? {
-    if (row.endsAtMs <= nowMs - 60_000) return null
+    if (row.endsAtMs <= nowMs - 15_000) return null
     val seconds = ((row.endsAtMs - nowMs + 999) / 1000).coerceAtLeast(0)
     return if (seconds == 0L) "starting…" else "in ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
+}
+
+fun laptopQuiet(row: LaptopCountdown, nowMs: Long): Boolean =
+    row.aliveAtMs != Long.MAX_VALUE && nowMs - row.aliveAtMs > 45_000
+
+fun countdownDescription(row: LaptopCountdown, nowMs: Long): String {
+    val seconds = ((row.endsAtMs - nowMs + 999) / 1000).coerceAtLeast(0)
+    if (seconds == 0L) return "Starting focus"
+    val minutes = seconds / 60
+    val rest = seconds % 60
+    return "Starts in " + listOfNotNull(
+        minutes.takeIf { it > 0 }?.let { "$it minute${if (it == 1L) "" else "s"}" },
+        rest.takeIf { it > 0 }?.let { "$it second${if (it == 1L) "" else "s"}" }
+    ).joinToString(" ")
 }
 
 data class AutoFocusEvent(val kind: String, val at: Instant)

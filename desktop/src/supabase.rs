@@ -148,6 +148,7 @@ impl Supabase {
             .header("Content-Type", "application/json")
             .header("Prefer", "resolution=merge-duplicates")
             .json(body)
+            .timeout(std::time::Duration::from_secs(5))
             .send()?;
         expect_ok(resp, &format!("insert into {}", table))
     }
@@ -225,7 +226,11 @@ impl Supabase {
                 .header("apikey", &self.anon_key)
                 .header("Authorization", format!("Bearer {}", self.access()?))
                 .header("Prefer", "resolution=merge-duplicates")
-                .json(row)
+                .json(&{
+                    let mut row = row.clone();
+                    row.remaining_secs = (row.ends_at - Utc::now()).num_seconds().max(0);
+                    row
+                })
                 .timeout(std::time::Duration::from_secs(10))
                 .send()?;
             return expect_ok(resp, "upsert countdown");
@@ -251,7 +256,7 @@ impl Supabase {
                 ("device_id", format!("eq.{}", row.device_id)),
                 ("updated_at", format!("eq.{}", row.updated_at.to_rfc3339())),
             ])
-            .json(&json!({"ends_at": row.ends_at}))
+            .json(&json!({"ends_at": row.ends_at, "remaining_secs": (row.ends_at - Utc::now()).num_seconds().max(0), "alive_at": Utc::now()}))
             .timeout(std::time::Duration::from_secs(10))
             .send()?;
         expect_ok(resp, "adjust countdown")
@@ -336,6 +341,7 @@ impl Supabase {
             .get(format!("{}/rest/v1/{}?select=*", self.url, table))
             .header("apikey", &self.anon_key)
             .header("Authorization", format!("Bearer {}", self.access()?))
+            .timeout(std::time::Duration::from_secs(2))
             .send()?;
         let rows: Vec<T> = json_ok(resp, table)?;
         Ok(rows.into_iter().next())

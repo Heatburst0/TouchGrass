@@ -29,11 +29,12 @@ pub struct CountdownInfo {
     pub block_phone: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum CountdownAction {
     StartNow,
     Dismiss,
+    Hide,
 }
 
 #[derive(Clone)]
@@ -45,6 +46,21 @@ struct Countdown {
 
 pub fn countdown(info: Option<CountdownInfo>) {
     let mut s = state();
+    if info
+        .as_ref()
+        .is_some_and(|i| s.last_target.as_ref() != Some(&i.target_id))
+    {
+        s.last_target = info.as_ref().map(|i| i.target_id.clone());
+        s.hidden_target = None;
+        s.prompt_seen = false;
+        s.suppressed_warned = false;
+    }
+    if let Some(i) = &info {
+        s.monitor_window = i.foreground;
+    }
+    if info.is_none() {
+        s.countdown_history = None;
+    }
     s.countdown = info.map(|info| {
         let proposed = info.sampled_at + Duration::from_secs(info.remaining_secs.max(0) as u64);
         let ends_at = countdown_deadline(s.countdown_history.as_ref(), &info, proposed);
@@ -62,7 +78,8 @@ fn countdown_deadline(
     match previous {
         Some(c)
             if c.info.target_id == info.target_id
-                && info.remaining_secs <= c.info.remaining_secs =>
+                && (c.ends_at.max(proposed) - c.ends_at.min(proposed))
+                    <= Duration::from_secs(5) =>
         {
             c.ends_at.min(proposed)
         }
@@ -70,12 +87,85 @@ fn countdown_deadline(
     }
 }
 
+pub fn pending() -> Option<(String, String, i64)> {
+    state().countdown.as_ref().map(|c| {
+        (
+            c.info.target_id.clone(),
+            c.info.label.clone(),
+            c.ends_at
+                .saturating_duration_since(Instant::now())
+                .as_secs() as i64,
+        )
+    })
+}
+pub fn skip_pending() {
+    let mut s = state();
+    if let Some(c) = s.countdown.take() {
+        s.countdown_actions
+            .push_back((c.info.target_id, CountdownAction::Dismiss));
+    }
+    drop(s);
+    crate::realtime::publish([crate::realtime::Event::CountdownAction]);
+}
+pub fn set_session(label: &str, seconds: i64) {
+    let mut s = state();
+    s.label = label.into();
+    s.session_end = Some(Instant::now() + Duration::from_secs(seconds.max(0) as u64));
+}
+pub fn status() -> String {
+    let s = state();
+    if let Some(h) = &s.hud {
+        return format!(
+            "Focus: running · {} · {} min left",
+            s.label,
+            s.session_end
+                .unwrap_or(h.phase_end)
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .div_ceil(60)
+        );
+    }
+    if let Some(c) = &s.countdown {
+        let secs = c
+            .ends_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        return format!(
+            "Focus: none · Auto-focus: starting in {}:{:02} ({})",
+            secs / 60,
+            secs % 60,
+            c.info.label
+        );
+    }
+    "Focus: none".into()
+}
+pub fn minutes_left() -> u64 {
+    let s = state();
+    s.hud.as_ref().map_or(0, |h| {
+        s.session_end
+            .unwrap_or(h.phase_end)
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .div_ceil(60)
+    })
+}
+
+pub fn reset_countdown() {
+    let mut s = state();
+    s.countdown = None;
+    s.countdown_history = None;
+    s.last_target = None;
+    s.hidden_target = None;
+    s.prompt_seen = false;
+    s.suppressed_warned = false;
+}
+
 pub fn take_countdown_action() -> Option<(String, CountdownAction)> {
     state().countdown_actions.pop_front()
 }
 
 pub fn skip_text(label: &str) -> String {
-    format!("Skipped \u{2014} auto-focus comes back after 15 min away from {label}")
+    format!("Auto-focus for {label} is off until you take a 15-min break.")
 }
 
 /// Capture the foreground identity alongside an activity sample.
@@ -115,7 +205,7 @@ struct Banner {
     title: String,
     body: String,
     tone: Tone,
-    until: Instant,
+    until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -123,6 +213,13 @@ struct State {
     countdown: Option<Countdown>,
     countdown_history: Option<Countdown>,
     countdown_actions: VecDeque<(String, CountdownAction)>,
+    hidden_target: Option<String>,
+    last_target: Option<String>,
+    pub monitor_window: isize,
+    prompt_seen: bool,
+    suppressed_warned: bool,
+    label: String,
+    session_end: Option<Instant>,
     hud: Option<Hud>,
     banner: Option<Banner>,
 }
@@ -144,6 +241,12 @@ pub fn phase(focus: bool, cycle: i64, cycles: i64, secs: i64) {
         .map_or((0, 0), |h| (h.productive_secs, h.off_task_secs));
     s.countdown = None;
     s.countdown_history = None;
+    s.countdown_actions.clear();
+    s.hidden_target = None;
+    s.last_target = None;
+    if s.banner.as_ref().is_some_and(|b| b.until.is_none()) {
+        s.banner = None;
+    }
     s.hud = Some(Hud {
         focus,
         cycle,
@@ -165,7 +268,10 @@ pub fn stats(productive_secs: i64, off_task_secs: i64) {
 
 /// Hide the corner timer (session over).
 pub fn clear_hud() {
-    state().hud = None;
+    let mut s = state();
+    s.hud = None;
+    s.session_end = None;
+    s.countdown_actions.clear();
 }
 
 /// Pop a translucent banner above the taskbar for a few seconds.
@@ -174,7 +280,11 @@ pub fn banner(title: &str, body: &str, tone: Tone) {
         title: title.to_string(),
         body: body.to_string(),
         tone,
-        until: Instant::now() + Duration::from_secs(BANNER_SECS),
+        until: if title == "Starting focus…" {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(BANNER_SECS))
+        },
     });
 }
 
@@ -208,7 +318,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delayed_samples_cannot_extend_deadline_until_remaining_increases() {
+    fn deadline_absorbs_only_jitter_and_moves_after_a_pause() {
         let sampled_at = Instant::now();
         let mut info = CountdownInfo {
             target_id: "code".into(),
@@ -226,16 +336,19 @@ mod tests {
             info: info.clone(),
             ends_at: initial,
         };
-        // A slow network response must not restart or extend the countdown.
-        info.sampled_at += Duration::from_secs(30);
-        for remaining in [120, 115] {
-            info.remaining_secs = remaining;
-            let proposed = info.sampled_at + Duration::from_secs(remaining as u64);
-            assert_eq!(
-                countdown_deadline(Some(&previous), &info, proposed),
-                initial
-            );
-        }
+        // Jitter is absorbed, but a sixty-second pause moves the deadline later.
+        info.sampled_at += Duration::from_secs(5);
+        info.remaining_secs = 115;
+        assert_eq!(
+            countdown_deadline(Some(&previous), &info, initial + Duration::from_secs(2)),
+            initial
+        );
+        info.sampled_at += Duration::from_secs(60);
+        let resumed = info.sampled_at + Duration::from_secs(115);
+        assert_eq!(
+            countdown_deadline(Some(&previous), &info, resumed),
+            initial + Duration::from_secs(60)
+        );
         // A real defer is allowed to move the deadline later.
         info.remaining_secs = 150;
         let deferred = info.sampled_at + Duration::from_secs(150);

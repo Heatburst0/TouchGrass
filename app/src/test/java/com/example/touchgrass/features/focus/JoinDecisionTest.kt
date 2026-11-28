@@ -86,11 +86,15 @@ class JoinDecisionTest {
     }
 
     @Test
-    fun `never ends a session the phone started itself, even after an earlier join`() {
+    fun `ends our session only when the shared row for that exact start was cleared`() {
         val own = start + 200 * minute
         assertEquals(
             JoinDecision.Action.None,
             decide(live(active = false), joined = null, localStart = own, remainingMs = 20 * minute)
+        )
+        assertEquals(
+            JoinDecision.Action.EndEarly,
+            decide(live(active = false, origin = me, startMs = own), joined = start, localStart = own, remainingMs = 20 * minute)
         )
         // A finished join leaves its marker; a later phone-owned session must not be ended by it.
         assertEquals(

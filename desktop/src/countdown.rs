@@ -2,7 +2,7 @@ use crate::supabase::{Supabase, WorkTarget};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
@@ -11,6 +11,8 @@ pub struct Row {
     pub label: String,
     pub focus_min: i64,
     pub ends_at: DateTime<Utc>,
+    #[serde(default)]
+    pub remaining_secs: i64,
     pub updated_at: DateTime<Utc>,
     pub skip_requested_at: Option<DateTime<Utc>>,
 }
@@ -20,9 +22,7 @@ impl Row {
         self.device_id == shown.device_id
             && self.target_id == shown.target_id
             && self.updated_at == shown.updated_at
-            && self
-                .skip_requested_at
-                .is_some_and(|at| at > shown.updated_at)
+            && self.skip_requested_at.is_some()
     }
 }
 
@@ -56,14 +56,16 @@ impl Lifecycle {
                 self.row = Some(Row {
                     device_id: device.into(),
                     target_id: target.id.clone(),
-                    label: target.label.clone(),
+                    label: crate::schedule::target_label(target),
                     focus_min: target.focus_min.clamp(5, 240),
                     ends_at,
+                    remaining_secs: remaining,
                     updated_at: DateTime::from_timestamp_micros(now.timestamp_micros())
                         .unwrap_or(now),
                     skip_requested_at: None,
                 });
             } else if let Some(row) = &mut self.row {
+                row.remaining_secs = remaining;
                 if (row.ends_at - ends_at).num_milliseconds().abs() > 10_000 {
                     row.ends_at = ends_at;
                 }
@@ -103,7 +105,9 @@ impl Sync {
         let (tx, skips) = mpsc::channel();
         let shared = state.clone();
         std::thread::spawn(move || {
+            let mut last_write = Instant::now();
             let mut written = 0;
+            let mut retry_secs = 1;
             let mut written_row: Option<Row> = None;
             loop {
                 let (lock, wake) = &*shared;
@@ -115,10 +119,15 @@ impl Sync {
                     .unwrap_or_else(|e| e.into_inner());
                 let (sb, row, revision) =
                     (desired.sb.clone(), desired.row.clone(), desired.revision);
+                let poll = desired.poll;
                 desired.poll = false;
                 drop(desired);
                 // Check first so a deadline adjustment cannot erase a pending phone skip.
-                if let Ok(Some(remote)) = sb.countdown_skip(&device) {
+                if let Ok(Some(remote)) = if row.is_some() || poll {
+                    sb.countdown_skip(&device)
+                } else {
+                    Ok(None)
+                } {
                     if row.as_ref().is_some_and(|r| remote.skipped(r)) {
                         written = revision;
                         let _ = tx.send(remote);
@@ -126,7 +135,9 @@ impl Sync {
                         continue;
                     }
                 }
-                if revision != written {
+                if revision != written
+                    || (row.is_some() && last_write.elapsed() >= Duration::from_secs(20))
+                {
                     let same_show = row
                         .as_ref()
                         .zip(written_row.as_ref())
@@ -139,12 +150,15 @@ impl Sync {
                     };
                     match result {
                         Ok(()) => {
+                            last_write = Instant::now();
+                            retry_secs = 1;
                             written = revision;
                             written_row = row;
                         }
                         Err(e) => {
                             eprintln!("countdown sync: {e}");
-                            std::thread::sleep(Duration::from_secs(1));
+                            std::thread::sleep(Duration::from_secs(retry_secs));
+                            retry_secs = (retry_secs * 2).min(60);
                         }
                     }
                 }
@@ -173,19 +187,25 @@ impl Sync {
 
 pub fn event(sb: &Supabase, device: &str, target: &WorkTarget, kind: &'static str) {
     let (sb, device, target) = (sb.clone(), device.to_owned(), target.clone());
+    // The worker retains failed events in memory and retries with capped backoff.
     std::thread::spawn(move || {
-        if let Err(e) = sb.autofocus_event(&device, &target, kind) {
-            eprintln!("auto-focus event: {e}");
+        let mut retry = 1;
+        loop {
+            match sb.autofocus_event(&device, &target, kind) {
+                Ok(()) => break,
+                Err(e) => eprintln!("auto-focus event queued: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(retry));
+            retry = (retry * 2).min(60);
         }
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn lifecycle_keeps_short_gaps_coalesces_deadlines_and_rejects_old_skips() {
+    fn lifecycle_keeps_short_gaps_coalesces_deadlines_and_accepts_skewed_skips() {
         let now = DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
         let t = WorkTarget {
             id: "a".into(),
@@ -216,7 +236,7 @@ mod tests {
         assert!(state.row.is_none());
         let mut remote = shown.clone();
         remote.skip_requested_at = Some(now - ChronoDuration::seconds(1));
-        assert!(!remote.skipped(&shown));
+        assert!(remote.skipped(&shown));
         remote.skip_requested_at = Some(now + ChronoDuration::seconds(1));
         assert!(remote.skipped(&shown));
         state.observe("pc", Some((&t, 60)), now, true);

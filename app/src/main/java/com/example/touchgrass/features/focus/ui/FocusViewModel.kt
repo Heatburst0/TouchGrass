@@ -74,11 +74,14 @@ class FocusViewModel @Inject constructor(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 skippingCountdowns.value -= key
-                countdownError.value = "Couldn't skip auto-focus. Try again."
+                countdownError.value = "Couldn't reach your laptop. Check your connection, or press Skip on the laptop."
             }
         }
     }
 
+    val remoteMessage = manager.remoteMessage
+    val joinedLabel = manager.joinedLabel
+    val laptopSession = autoFocus.laptopSession
     val activeSession = manager.activeSession
     val rememberedBlocked = settings.focusBlockedPackages
 
@@ -153,9 +156,11 @@ class FocusViewModel @Inject constructor(
     val apps = MutableStateFlow<List<AppInfo>>(emptyList())
 
     init {
+        viewModelScope.launch { autoFocus.skipConfirmed.collect { countdownError.value = "Skipped on your laptop" } }
         viewModelScope.launch {
             laptopCountdowns.collect { rows ->
-                skippingCountdowns.value = skippingCountdowns.value.intersect(rows.map { it.deviceId to it.shownAt }.toSet())
+                val keys = rows.map { it.deviceId to it.shownAt }.toSet()
+                skippingCountdowns.value = skippingCountdowns.value.intersect(keys)
             }
         }
         viewModelScope.launch { apps.value = installedApps.launchable() }

@@ -8,11 +8,18 @@ import com.example.touchgrass.di.ApplicationScope
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.status.SessionStatus
 import io.github.jan.supabase.postgrest.from
+import io.github.jan.supabase.postgrest.query.filter.FilterOperator
+import io.github.jan.supabase.realtime.realtime
 import io.github.jan.supabase.realtime.PostgresAction
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.postgresChangeFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -75,6 +82,9 @@ object JoinDecision {
             // The laptop ended the session we joined: stop too, unless we're about to finish anyway.
             elsewhere?.startMs != joinedStartMs && runningOurJoin &&
                 localRemainingMs > NATURAL_END_SLACK_MS -> Action.EndEarly
+            // A phone-origin session joined by the laptop can also be ended there.
+            !runningOurJoin && localStartAt != null && live?.active == false &&
+                live.startMs == localStartAt -> Action.EndEarly
             else -> Action.None
         }
     }
@@ -106,14 +116,13 @@ class RemoteSessionJoiner @Inject constructor(
 ) {
     private val lock = Mutex()
     @Volatile private var joinedStartMs: Long? = null
-    @Volatile private var realtimeStarted = false
 
     init {
         if (auth.isConfigured) {
             scope.launch {
-                auth.sessionStatus.collect { status ->
-                    if (status is SessionStatus.Authenticated) {
-                        check()
+                auth.sessionStatus.collectLatest { status ->
+                    if (status is SessionStatus.Authenticated) coroutineScope {
+                        launch { while (true) { check(); delay(20_000) } }
                         startRealtime()
                     }
                 }
@@ -144,6 +153,11 @@ class RemoteSessionJoiner @Inject constructor(
             val row = supabase.from("active_sessions").select().decodeList<RemoteLive>().firstOrNull()
             val now = System.currentTimeMillis()
             val local = manager.activeSession.value?.takeIf { focusPhaseAt(it, now) !is FocusPhase.Done }
+            if (row?.active == true && row.origin_device_id != deviceIdentity.current().id &&
+                local?.startAt == row.toDomain().startMs) {
+                joinedStartMs = local?.startAt
+                manager.joinedLabel.value = row.toDomain().label ?: "Focus"
+            }
             val action = JoinDecision.decide(
                 live = row?.toDomain(),
                 myDeviceId = deviceIdentity.current().id,
@@ -156,7 +170,7 @@ class RemoteSessionJoiner @Inject constructor(
                 is JoinDecision.Action.Join -> join(action.session)
                 JoinDecision.Action.EndEarly -> {
                     Timber.tag("Focus").i("Laptop ended the joined session — ending here too")
-                    manager.endEarly()
+                    manager.endedFromLaptop()
                 }
                 JoinDecision.Action.None -> Unit
             }
@@ -179,22 +193,29 @@ class RemoteSessionJoiner @Inject constructor(
                 blockedPackages = blocked
             ),
             syncToLaptop = false, // it's the laptop's session; don't re-broadcast
-            startAt = startMs // same start as the laptop: same end, and the records pair up
+            startAt = startMs, // same start as the laptop: same end, and the records pair up
+            fromLaptopLabel = live.label ?: "Focus"
         )
     }
 
-    private fun startRealtime() {
-        if (realtimeStarted) return
-        realtimeStarted = true
-        scope.launch {
-            runCatching {
-                val channel = supabase.channel("live-session-join")
+    private suspend fun startRealtime() {
+        while (true) {
+            val channel = supabase.channel("live-session-join")
+            try {
                 val changes = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
                     table = "active_sessions"
+                    auth.currentUserId()?.let { filter("user_id", FilterOperator.EQ, it) }
                 }
                 channel.subscribe()
+                check()
                 changes.collect { check() }
-            }.onFailure { Timber.tag("Focus").w(it, "live session realtime failed") }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Timber.tag("Focus").w(e, "live session realtime failed")
+            } finally {
+                withContext(NonCancellable) { runCatching { supabase.realtime.removeChannel(channel) } }
+            }
+            delay(5_000)
         }
     }
 

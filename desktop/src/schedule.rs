@@ -16,6 +16,11 @@ const SAMPLE_SECS: u64 = 5;
 const SYNC_SECS: u64 = 60;
 const HEARTBEAT_SECS: u64 = 5 * 60;
 
+mod auto;
+#[cfg(test)]
+use auto::auto_session_config;
+pub(crate) use auto::target_label;
+use auto::{countdown_target, start_auto_session};
 mod projects;
 use projects::ProjectDiscovery;
 
@@ -78,7 +83,11 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                     autofocus.dismiss(&target.id);
                     crate::countdown::event(&sb, &device_id, target, "skipped");
                     crate::log_line(&format!("auto-focus skipped from phone: {}", target.label));
-                    overlay::banner("Skipped from your phone", "", overlay::Tone::Warn);
+                    overlay::banner(
+                        "Skipped from your phone",
+                        &overlay::skip_text(&target_label(target)),
+                        overlay::Tone::Warn,
+                    );
                     overlay::countdown(None);
                     countdown.clear();
                     countdown_sync.update(&sb, None, false);
@@ -91,8 +100,14 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         while let Some((id, action)) = overlay::take_countdown_action() {
             match countdown_target(&id, ready && requested.is_none(), &targets, &autofocus) {
                 Ok(target) => match action {
+                    overlay::CountdownAction::Hide => {}
                     overlay::CountdownAction::Dismiss => {
                         autofocus.dismiss(&id);
+                        overlay::banner(
+                            "Skipped this time",
+                            &overlay::skip_text(&target_label(target)),
+                            overlay::Tone::Warn,
+                        );
                         countdown.clear();
                         countdown_sync.update(&sb, None, false);
                         crate::countdown::event(&sb, &device_id, target, "skipped");
@@ -105,7 +120,13 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         }
                     }
                 },
-                Err(reason) => overlay::banner(reason, "", overlay::Tone::Warn),
+                Err(reason) => {
+                    if action == overlay::CountdownAction::Dismiss {
+                        overlay::countdown(None);
+                    } else if action != overlay::CountdownAction::Hide {
+                        overlay::banner(reason, "", overlay::Tone::Warn);
+                    }
+                }
             }
         }
         if let Some(target) = requested {
@@ -123,27 +144,6 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             }
             continue;
         }
-        // Early invalidations can poll, but never create extra usage samples.
-        let sampled_at = Instant::now();
-        let sample = if sample_due(&mut last_sample, sampled_at) {
-            let foreground = overlay::foreground_window();
-            tracker.sample_active();
-            // Quota time and auto-focus count the app being open in front of you,
-            // with an idle cutoff — not only seconds with keystrokes.
-            let active = tracker.engaged();
-            let window = tracker.active_window_info();
-            let project = project::parse_project(&window.app, &window.title);
-            if active {
-                usage::record(&window.app, project.as_deref(), SAMPLE_SECS as i64);
-            }
-            if !window.app.is_empty() && !seen_apps.contains(&window.app) {
-                pending_apps.insert(window.app.clone(), window.display_name());
-            }
-            Some((active, window, project, foreground))
-        } else {
-            None
-        };
-
         if last_sync.is_none_or(|at| at.elapsed() >= Duration::from_secs(SYNC_SECS)) {
             last_sync = Some(Instant::now());
             usage::flush(&sb, &device_id);
@@ -181,7 +181,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
 
         if last_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(POLL_SECS)) {
             last_poll = Some(Instant::now());
-            countdown_sync.update(&sb, countdown.row.as_ref(), true);
+            countdown_sync.update(&sb, countdown.row.as_ref(), countdown.row.is_some());
             // Access tokens expire (~1h); re-auth periodically.
             if last_auth.elapsed() >= Duration::from_secs(25 * 60) {
                 match crate::authed(cfg) {
@@ -291,6 +291,27 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             }
         }
 
+        // Early invalidations can poll, but never create extra usage samples.
+        let sampled_at = Instant::now();
+        let sample = if sample_due(&mut last_sample, sampled_at) {
+            let foreground = overlay::foreground_window();
+            tracker.sample_active();
+            // Quota time and auto-focus count the app being open in front of you,
+            // with an idle cutoff — not only seconds with keystrokes.
+            let active = tracker.engaged();
+            let window = tracker.active_window_info();
+            let project = project::parse_project(&window.app, &window.title);
+            if active {
+                usage::record(&window.app, project.as_deref(), SAMPLE_SECS as i64);
+            }
+            if !window.app.is_empty() && !seen_apps.contains(&window.app) {
+                pending_apps.insert(window.app.clone(), window.display_name());
+            }
+            Some((active, window, project, foreground))
+        } else {
+            None
+        };
+
         let ready = started.elapsed() >= Duration::from_secs(SYNC_SECS) && !live_session;
         let fired = sample.as_ref().and_then(|(active, window, project, _)| {
             autofocus.observe(
@@ -303,6 +324,23 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             )
         });
         if let Some(target) = fired {
+            let late_action = auto::pending_start_action(
+                &target.id,
+                std::iter::from_fn(overlay::take_countdown_action),
+            );
+            if late_action == Some(overlay::CountdownAction::Dismiss) {
+                autofocus.dismiss(&target.id);
+                countdown.clear();
+                countdown_sync.update(&sb, None, false);
+                overlay::countdown(None);
+                crate::countdown::event(&sb, &device_id, &target, "skipped");
+                overlay::banner(
+                    "Skipped this time",
+                    &overlay::skip_text(&target_label(&target)),
+                    overlay::Tone::Warn,
+                );
+                continue;
+            }
             countdown.clear();
             countdown_sync.update(&sb, None, false);
             overlay::countdown(None);
@@ -315,7 +353,14 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         overlay::Tone::Warn,
                     );
                 }
-            } else if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus, true) {
+            } else if start_auto_session(
+                &sb,
+                &device_id,
+                &target,
+                &policy,
+                &mut autofocus,
+                late_action != Some(overlay::CountdownAction::StartNow),
+            ) {
                 autofocus.session_finished(started.elapsed().as_secs() as i64);
                 tracker = Tracker::new();
                 last_sample = Instant::now();
@@ -343,6 +388,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                             .iter()
                             .any(|t| t.id == r.target_id && t.enabled && t.auto_focus)
                 });
+            if !valid {
+                overlay::reset_countdown();
+            }
             countdown.observe(
                 &device_id,
                 upcoming.as_ref().map(|u| (&u.target, u.remaining_secs)),
@@ -368,106 +416,6 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         } else if sample.is_some() || !ready {
             overlay::countdown(None);
         }
-    }
-}
-
-fn target_label(target: &WorkTarget) -> String {
-    target
-        .project
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or(&target.label)
-        .to_string()
-}
-
-fn countdown_target<'a>(
-    id: &str,
-    ready: bool,
-    targets: &'a [WorkTarget],
-    autofocus: &AutoFocus,
-) -> std::result::Result<&'a WorkTarget, &'static str> {
-    let target = targets
-        .iter()
-        .find(|t| t.id == id)
-        .ok_or("Auto-focus unavailable \u{2014} target was removed")?;
-    if !target.enabled || !target.auto_focus {
-        return Err("Auto-focus unavailable \u{2014} target is disabled");
-    }
-    if !autofocus.armed(id) {
-        return Err("Auto-focus unavailable \u{2014} this streak was already handled");
-    }
-    if !ready {
-        return Err("Auto-focus unavailable \u{2014} agent is not ready or a session is running");
-    }
-    Ok(target)
-}
-
-fn start_auto_session(
-    sb: &crate::supabase::Supabase,
-    device_id: &str,
-    target: &WorkTarget,
-    policy: &Policy,
-    autofocus: &mut AutoFocus,
-    natural: bool,
-) -> bool {
-    // Only a confirmed live session defers; offline laptops enforce locally.
-    match sb.get_active_session() {
-        Ok(Some(a)) if a.is_live(Utc::now()) => {
-            autofocus.defer(&target.id);
-            if autofocus.notify_waiting(&target.id) {
-                overlay::banner(
-                    "Auto-focus waiting \u{2014} a focus session is already running",
-                    "",
-                    overlay::Tone::Warn,
-                );
-            }
-            return false;
-        }
-        Err(e) => {
-            crate::log_line(&format!(
-                "auto-focus live session check failed; starting locally: {e:#}"
-            ));
-        }
-        _ => {}
-    }
-    overlay::countdown(None);
-    crate::log_line(&format!("auto-focus started: {}", target.label));
-    let mut scfg = auto_session_config(target, policy);
-    if natural {
-        scfg.auto_threshold_min = Some(target.auto_focus_after_min.max(1));
-    }
-    crate::countdown::event(
-        sb,
-        device_id,
-        target,
-        if natural {
-            "auto_started"
-        } else {
-            "started_now"
-        },
-    );
-    if let Err(e) = run_session(sb, device_id, &scfg) {
-        eprintln!("auto-focus session failed: {e}");
-    }
-    true
-}
-
-/// Auto-focus uses the desktop policy and optionally broadcasts to the phone.
-fn auto_session_config(target: &WorkTarget, policy: &Policy) -> SessionConfig {
-    SessionConfig {
-        focus_min: target.focus_min.clamp(5, 240),
-        break_min: 0,
-        cycles: 1,
-        allowed_apps: policy.allowed_apps.clone(),
-        blocked_apps: policy.blocked_apps.clone(),
-        force_quit_apps: policy.force_quit_apps.clone(),
-        blocked_sites: policy.blocked_sites.clone(),
-        block_sites: target.block_sites,
-        watch_remote_stop: true,
-        broadcast: target.block_phone,
-        label: Some(target.label.clone()),
-        source: Some("AUTO".into()),
-        auto_threshold_min: None,
     }
 }
 

@@ -14,8 +14,8 @@ use winapi::um::winuser::{
     WM_MOUSELEAVE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 
-pub(super) const WIDTH: i32 = 540;
-pub(super) const HEIGHT: i32 = 186;
+pub(super) const WIDTH: i32 = 380;
+pub(super) const HEIGHT: i32 = 128;
 
 #[derive(Default)]
 struct Mouse {
@@ -25,16 +25,25 @@ struct Mouse {
 thread_local! { static MOUSE: RefCell<Mouse> = RefCell::new(Mouse::default()); }
 
 /// Shared geometry for rendering and hit testing, in logical pixels.
-fn buttons(scale: i32) -> [(RECT, CountdownAction); 2] {
+fn buttons(scale: i32) -> [(RECT, CountdownAction); 3] {
     let rect = |left, right| RECT {
         left: left * scale / 100,
-        top: 138 * scale / 100,
+        top: 80 * scale / 100,
         right: right * scale / 100,
-        bottom: 174 * scale / 100,
+        bottom: 112 * scale / 100,
     };
     [
         (rect(16, 140), CountdownAction::StartNow),
-        (rect(152, 248), CountdownAction::Dismiss),
+        (rect(152, 280), CountdownAction::Dismiss),
+        (
+            RECT {
+                left: 350 * scale / 100,
+                top: 0,
+                right: 380 * scale / 100,
+                bottom: 24 * scale / 100,
+            },
+            CountdownAction::Hide,
+        ),
     ]
 }
 fn hit_test(x: i32, y: i32, scale: i32) -> Option<CountdownAction> {
@@ -97,18 +106,27 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
             ReleaseCapture();
             if let Some((info, action)) = pressed.filter(|(_, a)| Some(*a) == hit()) {
                 let mut s = state();
-                s.countdown_actions
-                    .push_back((info.target_id.clone(), action));
-                s.countdown = None;
-                if action == CountdownAction::Dismiss {
-                    s.countdown_history = None;
+                if action == CountdownAction::Hide {
+                    s.hidden_target = Some(info.target_id.clone());
+                } else {
+                    s.countdown_actions
+                        .push_back((info.target_id.clone(), action));
+                }
+                if action != CountdownAction::Hide {
+                    s.countdown = None;
                 }
                 drop(s);
-                let title = match action {
-                    CountdownAction::StartNow => "Starting focus\u{2026}".to_string(),
-                    CountdownAction::Dismiss => crate::overlay::skip_text(&info.label),
-                };
-                crate::overlay::banner(&title, "", Tone::Good);
+                match action {
+                    CountdownAction::StartNow => {
+                        crate::overlay::banner("Starting focus…", "", Tone::Good)
+                    }
+                    CountdownAction::Dismiss => crate::overlay::banner(
+                        "Skipped this time",
+                        &crate::overlay::skip_text(&info.label),
+                        Tone::Warn,
+                    ),
+                    CountdownAction::Hide => {}
+                }
                 ShowWindow(hwnd, SW_HIDE);
                 super::tick();
                 winapi::um::winuser::UpdateWindow(handle(&BANNER));
@@ -130,13 +148,33 @@ unsafe fn busy() -> bool {
 pub(super) unsafe fn tick() {
     let hwnd = handle(&PROMPT);
     let foreground = GetForegroundWindow();
+    let warning = {
+        let mut s = state();
+        let warn = s.countdown.as_ref().is_some_and(|c| {
+            c.ends_at
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                <= 30
+        }) && !s.prompt_seen
+            && !s.suppressed_warned;
+        if warn {
+            s.suppressed_warned = true;
+        }
+        warn
+    };
+    if warning {
+        crate::overlay::banner(
+            "Auto-focus starts in 0:30 · skip from the tray",
+            "",
+            Tone::Warn,
+        );
+    }
     let show = {
         let s = state();
         s.hud.is_none()
             && s.countdown.as_ref().is_some_and(|c| {
-                (foreground == hwnd || foreground as isize == c.info.foreground)
-                    && Instant::now().saturating_duration_since(c.ends_at)
-                        <= Duration::from_secs(10)
+                s.hidden_target.as_ref() != Some(&c.info.target_id)
+                    && (foreground == hwnd || foreground as isize == c.info.foreground)
                     && s.countdown_actions.is_empty()
             })
     } && !busy();
@@ -148,6 +186,7 @@ pub(super) unsafe fn tick() {
         }
         return;
     }
+    state().prompt_seen = true;
     let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -198,7 +237,7 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
         right: rc.right - px(12),
         bottom: px(bottom),
     };
-    text(hdc, "AUTO-FOCUS", line(10, 28), 12, FW_BOLD, GREEN, DT_LEFT);
+    text(hdc, "AUTO-FOCUS", line(2, 16), 9, FW_BOLD, GREEN, DT_LEFT);
     let duration = c.ends_at.saturating_duration_since(Instant::now());
     let remain = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
     let clock = if remain == 0 {
@@ -206,7 +245,7 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
     } else {
         format!("Focus starts in {}:{:02}", remain / 60, remain % 60)
     };
-    text(hdc, &clock, line(30, 62), 24, FW_BOLD, TEXT, DT_LEFT);
+    text(hdc, &clock, line(16, 40), 18, FW_BOLD, TEXT, DT_LEFT);
     let options = format!(
         "{} min on {}{}{}",
         c.info.focus_min,
@@ -217,20 +256,29 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
             ""
         },
         if c.info.block_phone {
-            " · phone too"
+            " · locks phone too"
         } else {
             ""
         }
     );
-    text(hdc, &options, line(68, 89), 14, FW_NORMAL, TEXT, DT_LEFT);
+    text(hdc, &options, line(40, 58), 11, FW_NORMAL, TEXT, DT_LEFT);
     text(
         hdc,
         &format!(
-            "Counts while you work in {} · change in the phone app",
+            "Counts while you work in {} · pauses when you switch away",
             c.info.app_name
         ),
-        line(96, 120),
-        12,
+        line(58, 78),
+        10,
+        FW_NORMAL,
+        MUTED,
+        DT_LEFT | DT_WORDBREAK,
+    );
+    text(
+        hdc,
+        "Off until you’re away 15 min · Edit in the TouchGrass phone app",
+        line(112, 128),
+        9,
         FW_NORMAL,
         MUTED,
         DT_LEFT,
@@ -239,6 +287,7 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
     for (r, action) in buttons(px(100)) {
         let highlighted = hover == Some(action);
         let (label, color) = match action {
+            CountdownAction::Hide => ("×", MUTED),
             CountdownAction::StartNow => {
                 fill(
                     hdc,
@@ -263,14 +312,14 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
                     },
                     if highlighted { rgb(43, 55, 47) } else { BG },
                 );
-                ("Skip", if highlighted { TEXT } else { MUTED })
+                ("Skip this time", if highlighted { TEXT } else { MUTED })
             }
         };
         text(
             hdc,
             label,
             r,
-            14,
+            12,
             FW_SEMIBOLD,
             color,
             winapi::um::winuser::DT_CENTER | DT_VCENTER,
@@ -284,9 +333,9 @@ mod tests {
     fn button_hit_regions_scale_and_exclude_gap_and_edges() {
         for scale in [100, 150, 200] {
             let p = |v| v * scale / 100;
-            assert!(hit_test(p(20), p(140), scale) == Some(CountdownAction::StartNow));
-            assert!(hit_test(p(160), p(140), scale) == Some(CountdownAction::Dismiss));
-            for (x, y) in [(145, 140), (140, 140), (20, 174), (15, 140), (20, 137)] {
+            assert!(hit_test(p(20), p(84), scale) == Some(CountdownAction::StartNow));
+            assert!(hit_test(p(160), p(84), scale) == Some(CountdownAction::Dismiss));
+            for (x, y) in [(145, 84), (140, 84), (20, 112), (15, 84), (20, 79)] {
                 assert!(hit_test(p(x), p(y), scale).is_none());
             }
         }

@@ -119,14 +119,14 @@ fn websocket_url(base: &str, anon_key: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn join(token: &str) -> Value {
+fn join(token: &str, user: &str) -> Value {
     json!({
         "topic": TOPIC, "event": "phx_join", "ref": "1", "join_ref": "1",
         "payload": {
             "config": {
                 "broadcast": {"self": false}, "presence": {"key": ""},
                 "postgres_changes": (["active_sessions", "work_targets", "focus_schedules", "focus_policy", "autofocus_countdowns"]
-                    .map(|table| json!({"event": "*", "schema": "public", "table": table})))
+                    .map(|table| json!({"event": "*", "schema": "public", "table": table, "filter": format!("user_id=eq.{user}")})))
             },
             "access_token": token
         }
@@ -183,14 +183,41 @@ fn set_timeouts(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Result<()>
 }
 
 fn connected_loop(url: &str) -> Result<()> {
-    let (mut socket, _) = tungstenite::connect(url)?;
-    set_timeouts(&mut socket)?;
     let mut token = state()
         .token
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    socket.send(Message::Text(join(&token).to_string().into()))?;
+    // Resolve the authenticated user before joining, so subscriptions are scoped
+    // as well as protected by RLS. Failure leaves REST polling in charge.
+    let mut endpoint = reqwest::Url::parse(url)?;
+    let key = endpoint
+        .query_pairs()
+        .find(|(k, _)| k == "apikey")
+        .map(|(_, v)| v.into_owned())
+        .context("missing API key")?;
+    let scheme = if endpoint.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    };
+    endpoint
+        .set_scheme(scheme)
+        .map_err(|_| anyhow::anyhow!("invalid auth URL"))?;
+    endpoint.set_path("/auth/v1/user");
+    endpoint.set_query(None);
+    let user: Value = reqwest::blocking::Client::new()
+        .get(endpoint)
+        .header("apikey", key)
+        .bearer_auth(&token)
+        .timeout(Duration::from_secs(2))
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let user = user["id"].as_str().context("missing user id")?;
+    let (mut socket, _) = tungstenite::connect(url)?;
+    set_timeouts(&mut socket)?;
+    socket.send(Message::Text(join(&token, user).to_string().into()))?;
     let mut next_ref = 2;
     let mut heartbeat = Instant::now();
     let mut received = Instant::now();
@@ -297,7 +324,7 @@ mod tests {
 
     #[test]
     fn join_subscribes_to_all_tables_with_jwt() {
-        let frame = join("user-jwt");
+        let frame = join("user-jwt", "uid");
         assert_eq!(frame["topic"], TOPIC);
         assert_eq!(frame["event"], "phx_join");
         assert_eq!(frame["ref"], "1");
@@ -308,11 +335,11 @@ mod tests {
             json!({
                 "broadcast": {"self": false}, "presence": {"key": ""},
                 "postgres_changes": [
-                    {"event":"*", "schema":"public", "table":"active_sessions"},
-                    {"event":"*", "schema":"public", "table":"work_targets"},
-                    {"event":"*", "schema":"public", "table":"focus_schedules"},
-                    {"event":"*", "schema":"public", "table":"focus_policy"},
-                    {"event":"*", "schema":"public", "table":"autofocus_countdowns"}
+                    {"event":"*", "schema":"public", "table":"active_sessions", "filter":"user_id=eq.uid"},
+                    {"event":"*", "schema":"public", "table":"work_targets", "filter":"user_id=eq.uid"},
+                    {"event":"*", "schema":"public", "table":"focus_schedules", "filter":"user_id=eq.uid"},
+                    {"event":"*", "schema":"public", "table":"focus_policy", "filter":"user_id=eq.uid"},
+                    {"event":"*", "schema":"public", "table":"autofocus_countdowns", "filter":"user_id=eq.uid"}
                 ]
             })
         );

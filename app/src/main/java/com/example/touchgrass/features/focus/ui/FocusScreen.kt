@@ -2,6 +2,7 @@ package com.example.touchgrass.features.focus.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -20,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +74,13 @@ fun FocusScreen(
     val skippingCountdowns by viewModel.skippingCountdowns.collectAsState()
     val countdownError by viewModel.countdownError.collectAsState()
     val autoFocusWeek by viewModel.autoFocusWeek.collectAsState()
+    val laptopSession by viewModel.laptopSession.collectAsState()
+    val joinedLabel by viewModel.joinedLabel.collectAsState()
+    val remoteMessage by viewModel.remoteMessage.collectAsState()
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(remoteMessage) {
+        remoteMessage?.let { snackbar.showSnackbar(it); viewModel.remoteMessage.value = null }
+    }
     val laptopStatus by viewModel.laptopStatus.collectAsState()
     // Track the open row by id so the sheet shows fresh data when sync fills in detail.
     var openRecordId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -86,7 +97,10 @@ fun FocusScreen(
     // Accessibility must be on for any blocking to work.
     val context = LocalContext.current
     LaunchedEffect(countdownError) {
-        countdownError?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show() }
+        countdownError?.let {
+            if (it == "Skipped on your laptop") snackbar.showSnackbar(it)
+            else android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show()
+        }
         viewModel.countdownError.value = null
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -103,10 +117,10 @@ fun FocusScreen(
 
     // 1-second tick so countdowns update live; stops once the session is Done.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(active, laptopCountdowns) {
-        while (active != null || laptopCountdowns.isNotEmpty()) {
+    LaunchedEffect(active, laptopCountdowns, laptopSession) {
+        while (active != null || laptopCountdowns.isNotEmpty() || laptopSession != null) {
             now = System.currentTimeMillis()
-            if (focusPhaseAt(active, now) is FocusPhase.Done && laptopCountdowns.isEmpty()) break
+            if (focusPhaseAt(active, now) is FocusPhase.Done && laptopCountdowns.isEmpty() && laptopSession == null) break
             delay(1000)
         }
         now = System.currentTimeMillis()
@@ -137,140 +151,149 @@ fun FocusScreen(
         if (phase is FocusPhase.Done) viewModel.settleIfComplete()
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Ink)
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
-    ) {
-        Column {
-            Spacer(Modifier.height(8.dp))
-            Text("Focus", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
-            Text("Block distractions and get real work done.", color = TextSecondary, fontSize = 13.sp)
-        }
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Ink)
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
+            Column {
+                Spacer(Modifier.height(8.dp))
+                Text("Focus", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Block distractions and get real work done.", color = TextSecondary, fontSize = 13.sp)
+            }
 
-        if (!accessibilityOn) {
-            AccessibilityWarning(onEnable = {
-                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            })
-        }
+            if (!accessibilityOn) {
+                AccessibilityWarning(onEnable = {
+                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                })
+            }
 
-        when (phase) {
-            FocusPhase.Idle -> FocusSection(
-                label = "Start now",
-                explanation = "Block your distracting apps for a set time."
-            ) {
-                StartNowCard(
-                    blocked = blocked,
-                    lockedBlocked = if (canRemoveBlocked) emptySet() else weeklyPlan.effectiveCeiling.blockedPackages,
-                    apps = apps,
-                    labelOf = viewModel::label,
-                    syncToLaptop = syncToLaptop,
-                    blockSites = blockSites,
-                    onSetSyncToLaptop = viewModel::setSyncToLaptop,
-                    onSetBlockSites = viewModel::setBlockSites,
-                    onStart = { cfg, sync, block -> viewModel.start(cfg, sync, block) },
-                    onSaveBlocked = viewModel::saveBlocked
+            when (phase) {
+                FocusPhase.Idle -> FocusSection(
+                    label = "Start now",
+                    explanation = "Block your distracting apps for a set time."
+                ) {
+                    StartNowCard(
+                        blocked = blocked,
+                        lockedBlocked = if (canRemoveBlocked) emptySet() else weeklyPlan.effectiveCeiling.blockedPackages,
+                        apps = apps,
+                        labelOf = viewModel::label,
+                        syncToLaptop = syncToLaptop,
+                        blockSites = blockSites,
+                        onSetSyncToLaptop = viewModel::setSyncToLaptop,
+                        onSetBlockSites = viewModel::setBlockSites,
+                        onStart = { cfg, sync, block -> viewModel.start(cfg, sync, block) },
+                        onSaveBlocked = viewModel::saveBlocked
+                    )
+                }
+                is FocusPhase.Focusing -> RunningCard(
+                    title = "Focusing",
+                    subtitle = joinedLabel?.let { "$it · from laptop" } ?: "Cycle ${phase.cycle} of ${phase.totalCycles}  ·  distractions blocked",
+                    bigTime = mmss(phase.blockRemainingSec),
+                    caption = "${mmss(phase.sessionRemainingSec)} left in session",
+                    accent = GrassGreen,
+                    violations = viewModel.violations,
+                    strict = active?.config?.strict == true,
+                    onEnd = { viewModel.endEarly() }
+                )
+                is FocusPhase.OnBreak -> RunningCard(
+                    title = "Break",
+                    subtitle = joinedLabel?.let { "$it · from laptop" } ?: "Cycle ${phase.cycle} of ${phase.totalCycles}  ·  apps unblocked",
+                    bigTime = mmss(phase.breakRemainingSec),
+                    caption = "Back to focus when the timer ends",
+                    accent = AmberWarn,
+                    violations = viewModel.violations,
+                    strict = active?.config?.strict == true,
+                    onEnd = { viewModel.endEarly() }
+                )
+                FocusPhase.Done -> DoneCard(violations = viewModel.violations, onClear = { viewModel.clearToIdle() })
+            }
+
+            laptopSession?.takeIf { now < it.endMs }?.let { session ->
+                val ends = java.time.Instant.ofEpochMilli(session.endMs).atZone(java.time.ZoneId.systemDefault())
+                    .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                Text("Focus running on your laptop · ${session.label} · ends $ends", color = TextSecondary, fontSize = 13.sp)
+            }
+            laptopCountdowns.forEach { row ->
+                LaptopCountdownCard(
+                    row = row,
+                    nowMs = now,
+                    skipping = row.skipRequested || (row.deviceId to row.shownAt) in skippingCountdowns,
+                    onSkip = { viewModel.skipCountdown(row) }
                 )
             }
-            is FocusPhase.Focusing -> RunningCard(
-                title = "Focusing",
-                subtitle = "Cycle ${phase.cycle} of ${phase.totalCycles}  ·  distractions blocked",
-                bigTime = mmss(phase.blockRemainingSec),
-                caption = "${mmss(phase.sessionRemainingSec)} left in session",
-                accent = GrassGreen,
-                violations = viewModel.violations,
-                strict = active?.config?.strict == true,
-                onEnd = { viewModel.endEarly() }
-            )
-            is FocusPhase.OnBreak -> RunningCard(
-                title = "Break",
-                subtitle = "Cycle ${phase.cycle} of ${phase.totalCycles}  ·  apps unblocked",
-                bigTime = mmss(phase.breakRemainingSec),
-                caption = "Back to focus when the timer ends",
-                accent = AmberWarn,
-                violations = viewModel.violations,
-                strict = active?.config?.strict == true,
-                onEnd = { viewModel.endEarly() }
-            )
-            FocusPhase.Done -> DoneCard(violations = viewModel.violations, onClear = { viewModel.clearToIdle() })
-        }
 
-        laptopCountdowns.forEach { row ->
-            LaptopCountdownCard(
-                row = row,
-                nowMs = now,
-                skipping = row.skipRequested || (row.deviceId to row.shownAt) in skippingCountdowns,
-                onSkip = { viewModel.skipCountdown(row) }
-            )
-        }
-
-        FocusSection(
-            label = "Automatic focus",
-            explanation = "Let focus start by itself — at set times, or when you open a work project on your laptop."
-        ) {
-            if (autoFocusWeek.kept > 0 || autoFocusWeek.skipped > 0) {
-                Text(
-                    "This week: ${autoFocusWeek.kept} auto-starts kept · ${autoFocusWeek.skipped} skipped",
-                    color = TextSecondary,
-                    fontSize = 13.sp
-                )
-                Spacer(Modifier.height(10.dp))
-            }
-            AutomaticFocusTiles(
-                scheduleCount = schedules.count { it.enabled },
-                schedulesOpen = schedulesOpen,
-                autoFocusTargets = autoFocusTargets,
-                onToggleSchedules = { schedulesOpen = !schedulesOpen },
-                onOpenWorkTargets = onOpenWorkTargets
-            )
-            if (schedulesOpen) {
-                Spacer(Modifier.height(10.dp))
-                ScheduleSection(
-                    schedules = schedules,
-                    blocked = remembered,
-                    onAdd = { viewModel.addSchedule(it) },
-                    onDelete = { viewModel.deleteSchedule(it) }
-                )
-            }
-        }
-
-        FocusSection(
-            label = "Weekly quotas",
-            explanation = "Minimum time you commit to spend on a laptop project each week.",
-            trailing = { WeeklyLockBadge(weeklyPlan, onClick = onOpenWeeklyPlan) }
-        ) {
-            WeeklyQuotasCard(rows = quotaRows, onManage = onOpenWorkTargets)
-        }
-
-        FocusSection(
-            label = "Laptop",
-            explanation = "The TouchGrass agent on your computer tracks work time and blocks distractions there."
-        ) {
-            LaptopCard(status = laptopStatus, onOpenLaptopRules = onOpenLaptopRules)
-        }
-
-        if (suggestions.isNotEmpty()) {
             FocusSection(
-                label = "Time sinks",
-                explanation = "Social & entertainment apps you used most this week that focus doesn't block yet."
+                label = "Automatic focus",
+                explanation = "Let focus start by itself — at set times, or when you open a work project on your laptop."
             ) {
-                BlockSuggestionsCard(
-                    items = suggestions,
-                    onBlock = viewModel::blockSuggested,
-                    onDismiss = viewModel::dismissSuggestions
+                if (autoFocusWeek.kept > 0 || autoFocusWeek.skipped > 0) {
+                    Text(
+                        "This week: auto-focus ran ${autoFocusWeek.kept}× · skipped ${autoFocusWeek.skipped}×",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                AutomaticFocusTiles(
+                    scheduleCount = schedules.count { it.enabled },
+                    schedulesOpen = schedulesOpen,
+                    autoFocusTargets = autoFocusTargets,
+                    onToggleSchedules = { schedulesOpen = !schedulesOpen },
+                    onOpenWorkTargets = onOpenWorkTargets
                 )
+                if (schedulesOpen) {
+                    Spacer(Modifier.height(10.dp))
+                    ScheduleSection(
+                        schedules = schedules,
+                        blocked = remembered,
+                        onAdd = { viewModel.addSchedule(it) },
+                        onDelete = { viewModel.deleteSchedule(it) }
+                    )
+                }
+            }
+
+            FocusSection(
+                label = "Weekly quotas",
+                explanation = "Minimum time you commit to spend on a laptop project each week.",
+                trailing = { WeeklyLockBadge(weeklyPlan, onClick = onOpenWeeklyPlan) }
+            ) {
+                WeeklyQuotasCard(rows = quotaRows, onManage = onOpenWorkTargets)
+            }
+
+            FocusSection(
+                label = "Laptop",
+                explanation = "The TouchGrass agent on your computer tracks work time and blocks distractions there."
+            ) {
+                LaptopCard(status = laptopStatus, onOpenLaptopRules = onOpenLaptopRules)
+            }
+
+            if (suggestions.isNotEmpty()) {
+                FocusSection(
+                    label = "Time sinks",
+                    explanation = "Social & entertainment apps you used most this week that focus doesn't block yet."
+                ) {
+                    BlockSuggestionsCard(
+                        items = suggestions,
+                        onBlock = viewModel::blockSuggested,
+                        onDismiss = viewModel::dismissSuggestions
+                    )
+                }
+            }
+
+            FocusSection(
+                label = "Your record",
+                explanation = "Every focus session on your phone and laptop. Tap one for details."
+            ) {
+                RecordSection(stats = recordStats, items = recordItems, onOpen = { openRecordId = it.primary.id })
             }
         }
 
-        FocusSection(
-            label = "Your record",
-            explanation = "Every focus session on your phone and laptop. Tap one for details."
-        ) {
-            RecordSection(stats = recordStats, items = recordItems, onOpen = { openRecordId = it.primary.id })
-        }
+        SnackbarHost(hostState = snackbar, modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp))
     }
 
     openRecord?.let { item ->

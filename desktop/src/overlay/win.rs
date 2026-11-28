@@ -272,14 +272,17 @@ unsafe fn tick() {
     let now = Instant::now();
     let (show_hud, show_banner) = {
         let mut s = state();
-        if s.banner.as_ref().is_some_and(|b| now >= b.until) {
+        if s.banner
+            .as_ref()
+            .is_some_and(|b| b.until.is_some_and(|until| now >= until))
+        {
             s.banner = None;
         }
         (s.hud.is_some(), s.banner.is_some())
     }; // lock released before any Win32 call that could re-enter wnd_proc
 
-    let work = work_area();
     prompt::tick();
+    let work = active_work_area();
     let hud = handle(&HUD);
     if show_hud {
         let (w, h) = (px(HUD_W), px(HUD_H));
@@ -313,6 +316,30 @@ unsafe fn tick() {
         InvalidateRect(banner, null(), 0);
     } else {
         ShowWindow(banner, SW_HIDE);
+    }
+}
+
+unsafe fn active_work_area() -> RECT {
+    use winapi::um::winuser::{
+        GetForegroundWindow, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
+    };
+    let remembered = state().monitor_window;
+    let window = if remembered == 0 {
+        GetForegroundWindow()
+    } else {
+        remembered as HWND
+    };
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(
+        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+        &mut info,
+    ) != 0
+    {
+        info.rcWork
+    } else {
+        work_area()
     }
 }
 

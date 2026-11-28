@@ -23,7 +23,8 @@ pub fn run(cfg: Config) -> Result<()> {
 
     // Build the tray first so a build failure doesn't strand a running watch thread.
     let status = MenuItem::new("Show status", true, None);
-    let end_focus = MenuItem::new("End focus session", false, None);
+    let end_focus = MenuItem::new("No focus session running", false, None);
+    let skip = MenuItem::new("Skip auto-focus", false, None);
     let stop = MenuItem::new("Stop agent", true, None);
     let menu = Menu::new();
     menu.append_items(&[
@@ -31,6 +32,7 @@ pub fn run(cfg: Config) -> Result<()> {
         &PredefinedMenuItem::separator(),
         &status,
         &end_focus,
+        &skip,
         &stop,
     ])?;
 
@@ -68,6 +70,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // SAFETY: a thread timer needs no window; the message pump owns its lifetime.
     let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 250, None) };
     let end_focus_id = end_focus.id().clone();
+    let skip_id = skip.id().clone();
     let status_id = status.id().clone();
     let stop_id = stop.id().clone();
     let menu_rx = MenuEvent::receiver();
@@ -86,17 +89,50 @@ pub fn run(cfg: Config) -> Result<()> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        end_focus.set_enabled(crate::focus::is_running());
+        let running = crate::focus::is_running();
+        end_focus.set_enabled(running);
+        end_focus.set_text(if running {
+            format!(
+                "End focus early · {} min left",
+                crate::overlay::minutes_left()
+            )
+        } else {
+            "No focus session running".into()
+        });
+        skip.set_enabled(crate::overlay::pending().is_some());
         while let Ok(event) = menu_rx.try_recv() {
             if event.id == stop_id {
                 stop_requested = true;
                 break;
             } else if event.id == end_focus_id {
-                crate::focus::request_end();
+                let body = format!(
+                    "End focus now? {} min left. This counts as ended early on all devices.",
+                    crate::overlay::minutes_left()
+                );
+                let wide = |s: &str| {
+                    s.encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect::<Vec<_>>()
+                };
+                let answer = unsafe {
+                    winapi::um::winuser::MessageBoxW(
+                        std::ptr::null_mut(),
+                        wide(&body).as_ptr(),
+                        wide("End focus early…").as_ptr(),
+                        winapi::um::winuser::MB_YESNO
+                            | winapi::um::winuser::MB_ICONQUESTION
+                            | winapi::um::winuser::MB_DEFBUTTON2,
+                    )
+                };
+                if answer == winapi::um::winuser::IDYES {
+                    crate::focus::request_end();
+                }
+            } else if event.id == skip_id {
+                crate::overlay::skip_pending();
             } else if event.id == status_id {
                 crate::overlay::banner(
                     "TouchGrass agent is running",
-                    &format!("Signed in as {email}"),
+                    &format!("{} · Signed in as {email}", crate::overlay::status()),
                     crate::overlay::Tone::Good,
                 );
             }

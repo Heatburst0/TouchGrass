@@ -15,6 +15,7 @@ import com.example.touchgrass.features.focus.insights.SessionAppUsage
 import com.example.touchgrass.features.focus.insights.SessionSource
 import com.example.touchgrass.features.focus.insights.UsageEventsSource
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -46,6 +47,7 @@ class FocusSessionManager @Inject constructor(
     private val notifier: Notifier,
     private val orchestrator: GoalOrchestrator,
     private val activeSessions: ActiveSessionRepository,
+    private val sessionBroadcast: FocusSessionBroadcast,
     private val usageEvents: UsageEventsSource,
     private val appCategories: AppCategoryLookup,
     private val weeklyPlan: WeeklyPlanRepository,
@@ -53,6 +55,19 @@ class FocusSessionManager @Inject constructor(
 ) {
     @Volatile
     private var cached: ActiveFocus? = null
+    val remoteMessage = MutableStateFlow<String?>(null)
+    val joinedLabel = MutableStateFlow<String?>(null)
+
+    fun endedFromLaptop() {
+        scope.launch {
+            currentActive()?.let { active ->
+                val done = focusedMinutesAt(active, System.currentTimeMillis())
+                settleInternal(active, clear = true)
+                joinedLabel.value = null
+                remoteMessage.value = "Focus ended from your laptop · $done min done"
+            }
+        }
+    }
 
     /** The active session (or null). The UI ticks a 1s clock against it. */
     val activeSession: StateFlow<ActiveFocus?> =
@@ -79,17 +94,16 @@ class FocusSessionManager @Inject constructor(
         requested: FocusConfig,
         syncToLaptop: Boolean = false,
         blockSites: Boolean = false,
-        startAt: Long = System.currentTimeMillis()
+        startAt: Long = System.currentTimeMillis(),
+        fromLaptopLabel: String? = null
     ) {
+        joinedLabel.value = fromLaptopLabel
         violations = 0
         // While the weekly plan is locked, every session (manual or scheduled) blocks at least its apps.
         val plan = weeklyPlan.currentState()
         val config = if (plan.locked) {
             requested.copy(blockedPackages = requested.blockedPackages + plan.effectivePlan.blockedPackages)
         } else requested
-        if (syncToLaptop) {
-            activeSessions.broadcast(config.focusBlockMin, config.breakMin, config.cycles, blockSites)
-        }
         scope.launch {
             val active = ActiveFocus(startAt, config)
             settings.setActiveFocusJson(active.toJson())
@@ -102,6 +116,7 @@ class FocusSessionManager @Inject constructor(
                 endAt = active.endAt,
                 strict = config.strict
             )
+            if (syncToLaptop) sessionBroadcast.publish(config, blockSites, startAt)
         }
     }
 
@@ -113,7 +128,7 @@ class FocusSessionManager @Inject constructor(
 
     /** User ended the session (non-strict). Records it (early or complete) and clears. */
     fun endEarly() {
-        scope.launch { currentActive()?.let { settleInternal(it, clear = true) } }
+        scope.launch { currentActive()?.let { settleInternal(it, clear = true) }; joinedLabel.value = null }
     }
 
     /** "New session" after a completed run — just drop the finished session to idle. */

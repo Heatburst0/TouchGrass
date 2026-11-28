@@ -27,6 +27,21 @@ fn countdown_actions_use_target_identity_even_after_work_or_window_changes() {
     targets[0].auto_focus = true;
     assert!(autofocus.fire_now("code")); // reset active time must not reject a click
     assert!(countdown_target("code", true, &targets, &autofocus).is_err());
+    use overlay::CountdownAction::{Dismiss, StartNow};
+    assert_eq!(
+        auto::pending_start_action(
+            "code",
+            [("code".into(), StartNow), ("code".into(), Dismiss)]
+        ),
+        Some(Dismiss)
+    );
+    assert_eq!(
+        auto::pending_start_action(
+            "code",
+            [("other".into(), Dismiss), ("code".into(), StartNow)]
+        ),
+        Some(StartNow)
+    );
 }
 
 #[test]

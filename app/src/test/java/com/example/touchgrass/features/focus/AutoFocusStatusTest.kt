@@ -13,8 +13,11 @@ class AutoFocusStatusTest {
         assertEquals("in 1:47", countdownText(row, 0))
         assertEquals("in 0:01", countdownText(row, 106_999))
         assertEquals("starting…", countdownText(row, 107_000))
-        assertEquals("starting…", countdownText(row, 166_999))
-        assertNull(countdownText(row, 167_000))
+        assertEquals("starting…", countdownText(row, 121_999))
+        assertNull(countdownText(row, 122_000))
+        assertEquals("Starts in 1 minute 47 seconds", countdownDescription(row, 0))
+        assertEquals(false, laptopQuiet(row.copy(aliveAtMs = 0), 45_000))
+        assertEquals(true, laptopQuiet(row.copy(aliveAtMs = 0), 45_001))
     }
 
     @Test

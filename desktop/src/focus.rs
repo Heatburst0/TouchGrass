@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct SessionConfig {
@@ -26,16 +26,18 @@ pub struct SessionConfig {
     pub auto_threshold_min: Option<i64>,
 }
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static END_REQUESTED: AtomicBool = AtomicBool::new(false);
-
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const END_REQUESTED: u8 = 2;
+static SESSION_STATE: AtomicU8 = AtomicU8::new(IDLE);
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    SESSION_STATE.load(Ordering::SeqCst) != IDLE
 }
-
 pub fn request_end() {
-    if is_running() {
-        END_REQUESTED.store(true, Ordering::SeqCst);
+    if SESSION_STATE
+        .compare_exchange(RUNNING, END_REQUESTED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
         realtime::publish([Event::EndFocus]);
     }
 }
@@ -137,9 +139,8 @@ impl RemoteStop {
         let interval = Duration::from_secs(SAMPLE_SECS as u64);
         let started = Instant::now();
         loop {
-            if END_REQUESTED.swap(false, Ordering::SeqCst) {
+            if SESSION_STATE.load(Ordering::SeqCst) == END_REQUESTED {
                 self.local_end = true;
-                overlay::banner("Focus session ended early", "", Tone::Warn);
                 return true;
             }
             let timeout = interval.saturating_sub(started.elapsed()).min(
@@ -200,6 +201,16 @@ fn session_outcome(
     }
 }
 
+fn final_title(ran_full_time: bool, outcome: &str) -> &'static str {
+    if outcome == "COMPLETED" {
+        "Focus session complete"
+    } else if !ran_full_time {
+        "Focus session ended early"
+    } else {
+        "Session over — not enough on-task time to count"
+    }
+}
+
 /// Whether the blocked-app announcement cooldown has elapsed.
 fn should_announce(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t).as_secs() >= BLOCK_NOTICE_COOLDOWN_SECS)
@@ -210,7 +221,7 @@ fn should_announce(last: Option<Instant>, now: Instant) -> bool {
 struct SessionGuard;
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        RUNNING.store(false, Ordering::SeqCst);
+        SESSION_STATE.store(IDLE, Ordering::SeqCst);
         hosts::clear();
         overlay::clear_hud();
     }
@@ -233,6 +244,15 @@ fn block_notice(last: &mut HashMap<String, Instant>, app: &str, action: &str) {
 /// Runs a focus session, measuring productive time (input activity while an allowed
 /// app is focused) and writing telemetry + a final session row to Supabase.
 pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Result<()> {
+    run_session_started(sb, device_id, cfg, false, || {})
+}
+pub fn run_session_started(
+    sb: &Supabase,
+    device_id: &str,
+    cfg: &SessionConfig,
+    publish_status: bool,
+    on_started: impl FnOnce(),
+) -> Result<()> {
     let allowed: Vec<String> = cfg.allowed_apps.iter().map(|s| s.to_lowercase()).collect();
     let blocked: Vec<String> = cfg.blocked_apps.iter().map(|s| s.to_lowercase()).collect();
     let quit: Vec<String> = cfg
@@ -242,8 +262,8 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         .collect();
 
     hosts::clear(); // remove any stale block first
-    END_REQUESTED.store(false, Ordering::SeqCst);
-    RUNNING.store(true, Ordering::SeqCst);
+    while overlay::take_countdown_action().is_some() {}
+    SESSION_STATE.store(RUNNING, Ordering::SeqCst);
     let _session_guard = SessionGuard; // clears the block + HUD on any exit (incl. panic)
     let sites_blocked = cfg.block_sites && !cfg.blocked_sites.is_empty();
     // The hosts block doesn't reach a tab that's already open (live connections, the
@@ -255,14 +275,19 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         }
     }
 
+    on_started();
     let started = Utc::now();
-    let broadcast_active = cfg.broadcast
+    let broadcast_active = (cfg.broadcast || publish_status)
         && sb
             .set_active_session(&started.to_rfc3339(), device_id, broadcast_config(cfg))
             .is_ok();
 
+    overlay::set_session(
+        cfg.label.as_deref().unwrap_or("Focus"),
+        (cfg.cycles * cfg.focus_min + (cfg.cycles - 1).max(0) * cfg.break_min) * 60,
+    );
     let title = if let Some(threshold) = cfg.auto_threshold_min {
-        format!("In the zone for {threshold} min \u{2014} locking it in \u{1f512}")
+        format!("In the zone for {threshold} min \u{2014} focus started")
     } else if cfg.source.as_deref() == Some("AUTO") {
         format!(
             "Auto-focus started \u{b7} {} \u{b7} {} min",
@@ -272,29 +297,25 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     } else {
         "Focus session started".to_string()
     };
-    let body = if cfg.auto_threshold_min.is_some() {
+    let mut body = if cfg.auto_threshold_min.is_some() {
         format!(
-            "{} \u{b7} {} min focus",
+            "{} · {} min · end anytime from the tray",
             cfg.label.as_deref().unwrap_or("Focus"),
             cfg.focus_min
         )
     } else {
-        format!(
-            "{}×{}m focus{}{}",
-            cfg.cycles,
-            cfg.focus_min,
-            if cfg.break_min > 0 && cfg.cycles > 1 {
-                format!(" · {}m breaks", cfg.break_min)
-            } else {
-                String::new()
-            },
-            if sites_blocked {
-                " · sites blocked"
-            } else {
-                ""
-            }
-        )
+        [
+            sites_blocked.then_some("Sites blocked"),
+            (cfg.broadcast && broadcast_active).then_some("phone locked"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
     };
+    if cfg.broadcast && !broadcast_active {
+        body.push_str(" · phone not reached (offline)");
+    }
     overlay::banner(&title, &body, Tone::Good);
     let mut last_block_notice: HashMap<String, Instant> = HashMap::new();
     let mut off_secs = 0i64; // total off-task seconds, for the live HUD
@@ -430,10 +451,10 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         }
     }
 
-    RUNNING.store(false, Ordering::SeqCst);
+    SESSION_STATE.store(IDLE, Ordering::SeqCst);
     hosts::clear();
     overlay::clear_hud();
-    if cfg.broadcast {
+    if cfg.broadcast || publish_status || (remote.local_end && cfg.watch_remote_stop) {
         let _ = sb.clear_active_session();
     }
 
@@ -443,7 +464,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     let planned = cfg.cycles * cfg.focus_min;
     let outcome = session_outcome(ran_full_time, active_secs, planned * 60);
 
-    sb.insert_focus_session(&RemoteFocusSession {
+    let sync_result = sb.insert_focus_session(&RemoteFocusSession {
         id: uuid::Uuid::new_v4().to_string(),
         device_id: device_id.to_string(),
         started_at: started.to_rfc3339(),
@@ -456,123 +477,33 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         strict: false,
         outcome: outcome.into(),
         config: json!({ "allowed": cfg.allowed_apps, "apps": by_app, "offTask": off_app }),
-    })?;
+    });
 
     let off_task_min = off_app.values().sum::<i64>() / 60;
-    let title = if outcome == "COMPLETED" {
-        "Focus session complete"
+    let title = final_title(ran_full_time, outcome);
+    let summary = if ran_full_time && outcome != "COMPLETED" {
+        format!("{focused_min} min on-task · need at least 20% of {planned} min")
     } else {
-        "Focus session ended early"
+        format!("{focused_min} min productive · {off_task_min} min off-task")
     };
-    let summary = format!("{focused_min} min productive · {off_task_min} min off-task");
     overlay::clear_hud();
-    overlay::banner(title, &summary, Tone::Good);
+    overlay::banner(
+        title,
+        &summary,
+        if outcome == "COMPLETED" {
+            Tone::Good
+        } else {
+            Tone::Warn
+        },
+    );
     notify::toast(title, &summary); // keeps a record in the Action Center
 
     println!(
         "Session complete: {}/{} focus min productive · {} off-task switches. Synced.",
         focused_min, planned, violations
     );
-    Ok(())
+    sync_result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auto_broadcast_preserves_session_options_and_attribution() {
-        let cfg = SessionConfig {
-            focus_min: 50,
-            break_min: 0,
-            cycles: 1,
-            allowed_apps: vec![],
-            blocked_apps: vec![],
-            force_quit_apps: vec![],
-            blocked_sites: vec![],
-            block_sites: true,
-            watch_remote_stop: true,
-            broadcast: true,
-            label: Some("Build TouchGrass".into()),
-            source: Some("AUTO".into()),
-            auto_threshold_min: None,
-        };
-        assert_eq!(
-            broadcast_config(&cfg),
-            json!({
-                "focusBlockMin": 50, "breakMin": 0, "cycles": 1,
-                "blockSites": true, "blockPhone": true,
-                "source": "AUTO", "label": "Build TouchGrass",
-            })
-        );
-    }
-
-    #[test]
-    fn local_auto_ignores_stale_inactive_row_until_shared_activity() {
-        let mut observed = false;
-        assert!(!remote_stop_requested(false, &mut observed));
-        assert!(!remote_stop_requested(true, &mut observed));
-        assert!(remote_stop_requested(false, &mut observed));
-        // Joined and broadcast sessions already know the shared session exists.
-        assert!(remote_stop_requested(false, &mut true));
-    }
-
-    #[test]
-    fn outcome_requires_full_time_and_productivity() {
-        assert_eq!(session_outcome(true, 60, 100), "COMPLETED");
-        assert_eq!(session_outcome(true, 0, 100), "ENDED_EARLY");
-        assert_eq!(session_outcome(true, 20, 100), "COMPLETED");
-        assert_eq!(session_outcome(true, 20, 101), "ENDED_EARLY");
-        assert_eq!(session_outcome(true, 21, 101), "COMPLETED");
-        assert_eq!(session_outcome(false, 100, 100), "ENDED_EARLY");
-        assert_eq!(session_outcome(true, 0, 0), "COMPLETED");
-        assert_eq!(session_outcome(true, 0, -1), "COMPLETED");
-        assert_eq!(session_outcome(false, 0, 0), "ENDED_EARLY");
-    }
-
-    #[test]
-    fn blocked_sites_are_recognised_in_browser_titles_only_as_whole_words() {
-        let words = site_keywords(&[
-            "youtube.com".into(),
-            "https://m.youtube.com/feed".into(),
-            "www.instagram.com".into(),
-            "x.com".into(), // too short to match safely
-            "bbc.co.uk".into(),
-        ]);
-        assert_eq!(words, vec!["instagram", "youtube"]);
-        assert_eq!(
-            blocked_site_in_title("(645) YouTube - Google Chrome", &words).as_deref(),
-            Some("youtube")
-        );
-        assert_eq!(
-            blocked_site_in_title("Instagram • Brave", &words).as_deref(),
-            Some("instagram")
-        );
-        assert_eq!(
-            blocked_site_in_title("youtubers notes - Google Docs", &words),
-            None
-        );
-        assert!(
-            is_browser("google chrome")
-                && is_browser("microsoft edge")
-                && !is_browser("visual studio code")
-        );
-    }
-
-    #[test]
-    fn remote_stop_near_the_end_counts_as_finished() {
-        assert!(finished_with_other_device(0));
-        assert!(finished_with_other_device(120));
-        assert!(!finished_with_other_device(121));
-        assert!(!finished_with_other_device(20 * 60));
-    }
-
-    #[test]
-    fn announcements_respect_cooldown() {
-        let now = Instant::now();
-        assert!(should_announce(None, now));
-        assert!(!should_announce(Some(now), now + Duration::from_secs(59)));
-        assert!(should_announce(Some(now), now + Duration::from_secs(60)));
-        assert!(should_announce(Some(now), now + Duration::from_secs(61)));
-    }
-}
+mod tests;
