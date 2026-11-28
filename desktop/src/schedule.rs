@@ -16,67 +16,8 @@ const SAMPLE_SECS: u64 = 5;
 const SYNC_SECS: u64 = 60;
 const HEARTBEAT_SECS: u64 = 5 * 60;
 
-type ProjectUploads = Vec<((String, String), Instant)>;
-
-#[derive(Default)]
-struct ProjectDiscovery {
-    last_scan: Option<Instant>,
-    projects: Vec<(String, String)>,
-    uploaded: HashMap<(String, String), Instant>,
-    worker: Option<std::thread::JoinHandle<ProjectUploads>>,
-}
-
-impl ProjectDiscovery {
-    fn poll(&mut self, sb: &crate::supabase::Supabase, device_id: &str) {
-        if self
-            .last_scan
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 60 * 60))
-        {
-            self.projects = crate::projects_scan::scan();
-            self.last_scan = Some(Instant::now());
-        }
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.is_finished())
-        {
-            if let Some(worker) = self.worker.take() {
-                if let Ok(uploaded) = worker.join() {
-                    self.uploaded.extend(uploaded);
-                }
-            }
-        }
-        if self.worker.is_some() {
-            return;
-        }
-        let pending: Vec<_> = self
-            .projects
-            .iter()
-            .filter(|pair| {
-                self.uploaded
-                    .get(*pair)
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 60 * 60))
-            })
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-        let sb = sb.clone();
-        let device_id = device_id.to_string();
-        // Network requests must not delay foreground/input samples. Failures remain
-        // eligible at the next poll; only successful writes refresh the cache.
-        self.worker = Some(std::thread::spawn(move || {
-            pending
-                .into_iter()
-                .filter_map(|(app, project)| {
-                    sb.upsert_device_project(&device_id, &app, &project).ok()?;
-                    Some(((app, project), Instant::now()))
-                })
-                .collect()
-        }));
-    }
-}
+mod projects;
+use projects::ProjectDiscovery;
 
 /// Advance the sampling clock only for a real five-second observation.
 fn sample_due(last: &mut Instant, now: Instant) -> bool {
@@ -112,6 +53,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     let mut policy = Policy::default();
     let mut targets: Vec<WorkTarget> = Vec::new();
     let mut autofocus = AutoFocus::default();
+    let mut countdown = crate::countdown::Lifecycle::default();
+    let countdown_sync = crate::countdown::Sync::new(sb.clone(), device_id.clone());
     let mut live_session = false;
     let mut pending_schedule: Option<(DateTime<Utc>, String, SessionConfig)> = None;
 
@@ -119,13 +62,27 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         let interval = Duration::from_secs(SAMPLE_SECS);
         for event in realtime::wait(interval.saturating_sub(last_sample.elapsed())) {
             match event {
-                Event::CountdownAction => {}
+                Event::CountdownAction | Event::EndFocus => {}
+                Event::Countdowns => countdown_sync.update(&sb, countdown.row.as_ref(), true),
                 Event::ActiveSession => last_poll = None,
                 Event::Schedules | Event::Policy => {
                     last_poll = None;
                     pending_schedule = None; // revalidate imminent starts against changed rules
                 }
                 Event::WorkTargets => last_targets = None,
+            }
+        }
+        while let Some(remote) = countdown_sync.take_skip() {
+            if countdown.row.as_ref().is_some_and(|r| remote.skipped(r)) {
+                if let Some(target) = targets.iter().find(|t| t.id == remote.target_id) {
+                    autofocus.dismiss(&target.id);
+                    crate::countdown::event(&sb, &device_id, target, "skipped");
+                    crate::log_line(&format!("auto-focus skipped from phone: {}", target.label));
+                    overlay::banner("Skipped from your phone", "", overlay::Tone::Warn);
+                    overlay::countdown(None);
+                    countdown.clear();
+                    countdown_sync.update(&sb, None, false);
+                }
             }
         }
         // Clicks are handled before periodic network work or a new foreground sample.
@@ -136,6 +93,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 Ok(target) => match action {
                     overlay::CountdownAction::Dismiss => {
                         autofocus.dismiss(&id);
+                        countdown.clear();
+                        countdown_sync.update(&sb, None, false);
+                        crate::countdown::event(&sb, &device_id, target, "skipped");
                         overlay::countdown(None);
                         crate::log_line(&format!("auto-focus dismissed: {}", target.label));
                     }
@@ -150,7 +110,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         }
         if let Some(target) = requested {
             overlay::countdown(None);
-            if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus) {
+            countdown.clear();
+            countdown_sync.update(&sb, None, false);
+            if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus, false) {
                 autofocus.session_finished(started.elapsed().as_secs() as i64);
                 tracker = Tracker::new();
                 last_sample = Instant::now();
@@ -204,6 +166,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             .as_ref()
             .is_some_and(|(at, _, _)| *at <= Utc::now());
         if let Some((_, title, scfg)) = due.then(|| pending_schedule.take()).flatten() {
+            countdown.clear();
+            countdown_sync.update(&sb, None, false);
             println!("Starting scheduled \"{title}\"…");
             overlay::countdown(None);
             if let Err(e) = run_session(&sb, &device_id, &scfg) {
@@ -217,6 +181,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
 
         if last_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(POLL_SECS)) {
             last_poll = Some(Instant::now());
+            countdown_sync.update(&sb, countdown.row.as_ref(), true);
             // Access tokens expire (~1h); re-auth periodically.
             if last_auth.elapsed() >= Duration::from_secs(25 * 60) {
                 match crate::authed(cfg) {
@@ -258,6 +223,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             if let Ok(active) = active_check {
                 live_session = active.as_ref().is_some_and(|a| a.is_live(Utc::now()));
                 if live_session {
+                    countdown.clear();
+                    countdown_sync.update(&sb, None, false);
                     overlay::countdown(None);
                 }
                 if let Some(a) = active {
@@ -317,6 +284,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         broadcast: false,
                         label: None,
                         source: None,
+                        auto_threshold_min: None,
                     };
                     pending_schedule = Some((at, title, scfg));
                 }
@@ -335,6 +303,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             )
         });
         if let Some(target) = fired {
+            countdown.clear();
+            countdown_sync.update(&sb, None, false);
             overlay::countdown(None);
             if !ready {
                 autofocus.defer(&target.id);
@@ -345,7 +315,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         overlay::Tone::Warn,
                     );
                 }
-            } else if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus) {
+            } else if start_auto_session(&sb, &device_id, &target, &policy, &mut autofocus, true) {
                 autofocus.session_finished(started.elapsed().as_secs() as i64);
                 tracker = Tracker::new();
                 last_sample = Instant::now();
@@ -365,6 +335,22 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             })
             .flatten()
             .filter(|u| tracker.engaged() && u.remaining_secs <= overlay::COUNTDOWN_SECS);
+        if sample.is_some() || !ready {
+            let valid = ready
+                && countdown.row.as_ref().is_none_or(|r| {
+                    autofocus.countdown_armed(&r.target_id)
+                        && targets
+                            .iter()
+                            .any(|t| t.id == r.target_id && t.enabled && t.auto_focus)
+                });
+            countdown.observe(
+                &device_id,
+                upcoming.as_ref().map(|u| (&u.target, u.remaining_secs)),
+                Utc::now(),
+                valid,
+            );
+            countdown_sync.update(&sb, countdown.row.as_ref(), false);
+        }
         if let Some(u) = upcoming {
             if let Some((_, window, _, foreground)) = sample.as_ref() {
                 overlay::countdown(Some(overlay::CountdownInfo {
@@ -422,6 +408,7 @@ fn start_auto_session(
     target: &WorkTarget,
     policy: &Policy,
     autofocus: &mut AutoFocus,
+    natural: bool,
 ) -> bool {
     // Only a confirmed live session defers; offline laptops enforce locally.
     match sb.get_active_session() {
@@ -445,7 +432,20 @@ fn start_auto_session(
     }
     overlay::countdown(None);
     crate::log_line(&format!("auto-focus started: {}", target.label));
-    let scfg = auto_session_config(target, policy);
+    let mut scfg = auto_session_config(target, policy);
+    if natural {
+        scfg.auto_threshold_min = Some(target.auto_focus_after_min.max(1));
+    }
+    crate::countdown::event(
+        sb,
+        device_id,
+        target,
+        if natural {
+            "auto_started"
+        } else {
+            "started_now"
+        },
+    );
     if let Err(e) = run_session(sb, device_id, &scfg) {
         eprintln!("auto-focus session failed: {e}");
     }
@@ -467,6 +467,7 @@ fn auto_session_config(target: &WorkTarget, policy: &Policy) -> SessionConfig {
         broadcast: target.block_phone,
         label: Some(target.label.clone()),
         source: Some("AUTO".into()),
+        auto_threshold_min: None,
     }
 }
 
@@ -492,6 +493,7 @@ fn session_from_config(config: &serde_json::Value, p: &Policy) -> SessionConfig 
             .get("label")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        auto_threshold_min: None,
         source: config
             .get("source")
             .and_then(|v| v.as_str())

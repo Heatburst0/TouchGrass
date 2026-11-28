@@ -108,6 +108,12 @@ impl AutoFocus {
         self.streaks.get(id).is_some_and(|s| !s.disarmed)
     }
 
+    pub fn countdown_armed(&self, id: &str) -> bool {
+        self.streaks
+            .get(id)
+            .is_some_and(|s| !s.disarmed && s.active > 0)
+    }
+
     /// Notify only once until the continuous work streak resets.
     pub fn notify_waiting(&mut self, id: &str) -> bool {
         let Some(s) = self.streaks.get_mut(id) else {

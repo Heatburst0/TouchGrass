@@ -9,11 +9,13 @@ import com.example.touchgrass.core.remote.LaptopStatus
 import com.example.touchgrass.core.remote.LaptopStatusRepository
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
 import com.example.touchgrass.features.focus.AppInfo
+import com.example.touchgrass.features.focus.AutoFocusRepository
 import com.example.touchgrass.features.focus.FocusConfig
 import com.example.touchgrass.features.focus.FocusSchedule
 import com.example.touchgrass.features.focus.FocusScheduleRepository
 import com.example.touchgrass.features.focus.FocusSessionManager
 import com.example.touchgrass.features.focus.InstalledApps
+import com.example.touchgrass.features.focus.LaptopCountdown
 import com.example.touchgrass.features.focus.insights.AppCategoryLookup
 import com.example.touchgrass.features.focus.insights.RecordItem
 import com.example.touchgrass.features.focus.insights.RecordMerger
@@ -24,6 +26,7 @@ import com.example.touchgrass.features.worktargets.WorkTargetsRepository
 import com.example.touchgrass.features.worktargets.ui.TargetRow
 import com.example.touchgrass.features.worktargets.ui.buildTargetRows
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,8 +54,31 @@ class FocusViewModel @Inject constructor(
     private val appCategories: AppCategoryLookup,
     private val weeklyPlanRepo: WeeklyPlanRepository,
     private val workTargets: WorkTargetsRepository,
+    private val autoFocus: AutoFocusRepository,
     private val laptopStatusRepo: LaptopStatusRepository
 ) : ViewModel() {
+    val laptopCountdowns = autoFocus.countdowns
+    val autoFocusWeek = autoFocus.week
+    val skippingCountdowns = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
+    val countdownError = MutableStateFlow<String?>(null)
+
+    suspend fun observeAutoFocus() = autoFocus.observe()
+
+    fun skipCountdown(row: LaptopCountdown) {
+        val key = row.deviceId to row.shownAt
+        if (key in skippingCountdowns.value) return
+        skippingCountdowns.value += key
+        viewModelScope.launch {
+            try {
+                autoFocus.skip(row)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                skippingCountdowns.value -= key
+                countdownError.value = "Couldn't skip auto-focus. Try again."
+            }
+        }
+    }
+
     val activeSession = manager.activeSession
     val rememberedBlocked = settings.focusBlockedPackages
 
@@ -127,6 +153,11 @@ class FocusViewModel @Inject constructor(
     val apps = MutableStateFlow<List<AppInfo>>(emptyList())
 
     init {
+        viewModelScope.launch {
+            laptopCountdowns.collect { rows ->
+                skippingCountdowns.value = skippingCountdowns.value.intersect(rows.map { it.deviceId to it.shownAt }.toSet())
+            }
+        }
         viewModelScope.launch { apps.value = installedApps.launchable() }
         viewModelScope.launch {
             weekUsage.value = usageEvents.totalForegroundMillis(System.currentTimeMillis() - WEEK_MS)

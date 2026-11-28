@@ -15,6 +15,8 @@ const HEARTBEAT_SECS: u64 = 25;
 pub enum Event {
     ActiveSession,
     CountdownAction,
+    Countdowns,
+    EndFocus,
     WorkTargets,
     Schedules,
     Policy,
@@ -123,7 +125,7 @@ fn join(token: &str) -> Value {
         "payload": {
             "config": {
                 "broadcast": {"self": false}, "presence": {"key": ""},
-                "postgres_changes": (["active_sessions", "work_targets", "focus_schedules", "focus_policy"]
+                "postgres_changes": (["active_sessions", "work_targets", "focus_schedules", "focus_policy", "autofocus_countdowns"]
                     .map(|table| json!({"event": "*", "schema": "public", "table": table})))
             },
             "access_token": token
@@ -145,6 +147,7 @@ fn parse_event(frame: &Value) -> Option<Event> {
     }
     match frame["payload"]["data"]["table"].as_str()? {
         "active_sessions" => Some(Event::ActiveSession),
+        "autofocus_countdowns" => Some(Event::Countdowns),
         "work_targets" => Some(Event::WorkTargets),
         "focus_schedules" => Some(Event::Schedules),
         "focus_policy" => Some(Event::Policy),
@@ -234,6 +237,7 @@ fn connected_loop(url: &str) -> Result<()> {
                             // Reconcile changes missed while disconnected, once per join.
                             publish([
                                 Event::ActiveSession,
+                                Event::Countdowns,
                                 Event::WorkTargets,
                                 Event::Schedules,
                                 Event::Policy,
@@ -307,7 +311,8 @@ mod tests {
                     {"event":"*", "schema":"public", "table":"active_sessions"},
                     {"event":"*", "schema":"public", "table":"work_targets"},
                     {"event":"*", "schema":"public", "table":"focus_schedules"},
-                    {"event":"*", "schema":"public", "table":"focus_policy"}
+                    {"event":"*", "schema":"public", "table":"focus_policy"},
+                    {"event":"*", "schema":"public", "table":"autofocus_countdowns"}
                 ]
             })
         );

@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct SessionConfig {
@@ -23,6 +23,21 @@ pub struct SessionConfig {
     pub broadcast: bool,         // upsert active_sessions so other devices start too
     pub label: Option<String>,
     pub source: Option<String>,
+    pub auto_threshold_min: Option<i64>,
+}
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static END_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+pub fn request_end() {
+    if is_running() {
+        END_REQUESTED.store(true, Ordering::SeqCst);
+        realtime::publish([Event::EndFocus]);
+    }
 }
 
 const SAMPLE_SECS: i64 = 5;
@@ -114,17 +129,19 @@ struct RemoteStop {
     last_check: Instant,
     observed_active: bool,
     deferred: Vec<Event>,
+    local_end: bool,
 }
 
 impl RemoteStop {
     fn wait_sample(&mut self, sb: &Supabase, enabled: bool) -> bool {
         let interval = Duration::from_secs(SAMPLE_SECS as u64);
-        if !enabled {
-            sleep(interval);
-            return false;
-        }
         let started = Instant::now();
         loop {
+            if END_REQUESTED.swap(false, Ordering::SeqCst) {
+                self.local_end = true;
+                overlay::banner("Focus session ended early", "", Tone::Warn);
+                return true;
+            }
             let timeout = interval.saturating_sub(started.elapsed()).min(
                 Duration::from_secs(REMOTE_CHECK_SECS as u64)
                     .saturating_sub(self.last_check.elapsed()),
@@ -132,11 +149,16 @@ impl RemoteStop {
             let events = realtime::wait(timeout);
             let changed = events.contains(&Event::ActiveSession);
             for event in events {
-                if event != Event::ActiveSession && !self.deferred.contains(&event) {
+                if event != Event::ActiveSession
+                    && event != Event::EndFocus
+                    && !self.deferred.contains(&event)
+                {
                     self.deferred.push(event);
                 }
             }
-            if changed || self.last_check.elapsed() >= Duration::from_secs(REMOTE_CHECK_SECS as u64)
+            if enabled
+                && (changed
+                    || self.last_check.elapsed() >= Duration::from_secs(REMOTE_CHECK_SECS as u64))
             {
                 self.last_check = Instant::now();
                 if let Ok(Some(session)) = sb.get_active_session() {
@@ -145,6 +167,9 @@ impl RemoteStop {
                         return true;
                     }
                 }
+            }
+            if !enabled {
+                self.last_check = Instant::now();
             }
             if started.elapsed() >= interval {
                 return false;
@@ -185,6 +210,7 @@ fn should_announce(last: Option<Instant>, now: Instant) -> bool {
 struct SessionGuard;
 impl Drop for SessionGuard {
     fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
         hosts::clear();
         overlay::clear_hud();
     }
@@ -216,6 +242,8 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         .collect();
 
     hosts::clear(); // remove any stale block first
+    END_REQUESTED.store(false, Ordering::SeqCst);
+    RUNNING.store(true, Ordering::SeqCst);
     let _session_guard = SessionGuard; // clears the block + HUD on any exit (incl. panic)
     let sites_blocked = cfg.block_sites && !cfg.blocked_sites.is_empty();
     // The hosts block doesn't reach a tab that's already open (live connections, the
@@ -233,7 +261,9 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
             .set_active_session(&started.to_rfc3339(), device_id, broadcast_config(cfg))
             .is_ok();
 
-    let title = if cfg.source.as_deref() == Some("AUTO") {
+    let title = if let Some(threshold) = cfg.auto_threshold_min {
+        format!("In the zone for {threshold} min \u{2014} locking it in \u{1f512}")
+    } else if cfg.source.as_deref() == Some("AUTO") {
         format!(
             "Auto-focus started \u{b7} {} \u{b7} {} min",
             cfg.label.as_deref().unwrap_or("Focus"),
@@ -242,9 +272,14 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     } else {
         "Focus session started".to_string()
     };
-    overlay::banner(
-        &title,
-        &format!(
+    let body = if cfg.auto_threshold_min.is_some() {
+        format!(
+            "{} \u{b7} {} min focus",
+            cfg.label.as_deref().unwrap_or("Focus"),
+            cfg.focus_min
+        )
+    } else {
+        format!(
             "{}×{}m focus{}{}",
             cfg.cycles,
             cfg.focus_min,
@@ -258,9 +293,9 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
             } else {
                 ""
             }
-        ),
-        Tone::Good,
-    );
+        )
+    };
+    overlay::banner(&title, &body, Tone::Good);
     let mut last_block_notice: HashMap<String, Instant> = HashMap::new();
     let mut off_secs = 0i64; // total off-task seconds, for the live HUD
 
@@ -275,6 +310,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         last_check: Instant::now(),
         observed_active: broadcast_active || cfg.source.as_deref() != Some("AUTO"),
         deferred: Vec::new(),
+        local_end: false,
     };
     let mut last_usage_flush = Instant::now();
 
@@ -299,7 +335,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
             if remote.wait_sample(sb, cfg.watch_remote_stop) {
                 let remaining = (block_secs - elapsed)
                     + (cfg.cycles - cycle) * (cfg.focus_min + cfg.break_min) * 60;
-                ran_full_time = finished_with_other_device(remaining);
+                ran_full_time = !remote.local_end && finished_with_other_device(remaining);
                 break 'session;
             }
             elapsed += SAMPLE_SECS;
@@ -377,7 +413,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
                     let remaining = cfg.break_min * 60 - tick * SAMPLE_SECS
                         + (cfg.cycles - cycle) * cfg.focus_min * 60
                         + (cfg.cycles - cycle - 1) * cfg.break_min * 60;
-                    ran_full_time = finished_with_other_device(remaining);
+                    ran_full_time = !remote.local_end && finished_with_other_device(remaining);
                     break 'session;
                 }
                 tracker.sample_active();
@@ -394,12 +430,14 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
         }
     }
 
-    usage::flush(sb, device_id);
+    RUNNING.store(false, Ordering::SeqCst);
     hosts::clear();
+    overlay::clear_hud();
     if cfg.broadcast {
         let _ = sb.clear_active_session();
     }
 
+    usage::flush(sb, device_id);
     let ended = Utc::now();
     let focused_min = active_secs / 60;
     let planned = cfg.cycles * cfg.focus_min;
@@ -424,7 +462,7 @@ pub fn run_session(sb: &Supabase, device_id: &str, cfg: &SessionConfig) -> Resul
     let title = if outcome == "COMPLETED" {
         "Focus session complete"
     } else {
-        "Focus session ended"
+        "Focus session ended early"
     };
     let summary = format!("{focused_min} min productive · {off_task_min} min off-task");
     overlay::clear_hud();
@@ -457,6 +495,7 @@ mod tests {
             broadcast: true,
             label: Some("Build TouchGrass".into()),
             source: Some("AUTO".into()),
+            auto_threshold_min: None,
         };
         assert_eq!(
             broadcast_config(&cfg),

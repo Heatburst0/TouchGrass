@@ -217,6 +217,70 @@ impl Supabase {
         self.insert("device_events", e)
     }
 
+    pub fn write_countdown(&self, device: &str, row: Option<&crate::countdown::Row>) -> Result<()> {
+        if let Some(row) = row {
+            let resp = self
+                .http
+                .post(format!("{}/rest/v1/autofocus_countdowns", self.url))
+                .header("apikey", &self.anon_key)
+                .header("Authorization", format!("Bearer {}", self.access()?))
+                .header("Prefer", "resolution=merge-duplicates")
+                .json(row)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()?;
+            return expect_ok(resp, "upsert countdown");
+        }
+        let resp = self
+            .http
+            .delete(format!("{}/rest/v1/autofocus_countdowns", self.url))
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", self.access()?))
+            .query(&[("device_id", format!("eq.{device}"))])
+            .timeout(std::time::Duration::from_secs(10))
+            .send()?;
+        expect_ok(resp, "delete countdown")
+    }
+
+    pub fn adjust_countdown(&self, row: &crate::countdown::Row) -> Result<()> {
+        let resp = self
+            .http
+            .patch(format!("{}/rest/v1/autofocus_countdowns", self.url))
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", self.access()?))
+            .query(&[
+                ("device_id", format!("eq.{}", row.device_id)),
+                ("updated_at", format!("eq.{}", row.updated_at.to_rfc3339())),
+            ])
+            .json(&json!({"ends_at": row.ends_at}))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()?;
+        expect_ok(resp, "adjust countdown")
+    }
+
+    pub fn countdown_skip(&self, device: &str) -> Result<Option<crate::countdown::Row>> {
+        let resp = self
+            .http
+            .get(format!("{}/rest/v1/autofocus_countdowns", self.url))
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", self.access()?))
+            .query(&[
+                ("device_id", format!("eq.{device}")),
+                ("select", "*".into()),
+            ])
+            .timeout(std::time::Duration::from_secs(10))
+            .send()?;
+        let rows: Vec<crate::countdown::Row> = json_ok(resp, "read countdown")?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub fn autofocus_event(&self, device: &str, target: &WorkTarget, kind: &str) -> Result<()> {
+        self.insert(
+            "autofocus_events",
+            &json!({"device_id": device,
+            "target_id": target.id, "label": target.label, "kind": kind}),
+        )
+    }
+
     pub fn list_schedules(&self) -> Result<Vec<RemoteSchedule>> {
         let resp = self
             .http

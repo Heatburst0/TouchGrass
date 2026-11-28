@@ -10,7 +10,8 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::winuser::{
-    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_QUIT,
+    DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer, TranslateMessage, MSG,
+    WM_QUIT,
 };
 
 /// Run the watch loop in the background and own the tray + Windows message pump.
@@ -22,12 +23,14 @@ pub fn run(cfg: Config) -> Result<()> {
 
     // Build the tray first so a build failure doesn't strand a running watch thread.
     let status = MenuItem::new("Show status", true, None);
+    let end_focus = MenuItem::new("End focus session", false, None);
     let stop = MenuItem::new("Stop agent", true, None);
     let menu = Menu::new();
     menu.append_items(&[
         &MenuItem::new("TouchGrass focus agent", false, None),
         &PredefinedMenuItem::separator(),
         &status,
+        &end_focus,
         &stop,
     ])?;
 
@@ -62,6 +65,9 @@ pub fn run(cfg: Config) -> Result<()> {
         unsafe { PostThreadMessageW(main_tid, WM_QUIT, 0, 0) };
     });
 
+    // SAFETY: a thread timer needs no window; the message pump owns its lifetime.
+    let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 250, None) };
+    let end_focus_id = end_focus.id().clone();
     let status_id = status.id().clone();
     let stop_id = stop.id().clone();
     let menu_rx = MenuEvent::receiver();
@@ -80,10 +86,13 @@ pub fn run(cfg: Config) -> Result<()> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        end_focus.set_enabled(crate::focus::is_running());
         while let Ok(event) = menu_rx.try_recv() {
             if event.id == stop_id {
                 stop_requested = true;
                 break;
+            } else if event.id == end_focus_id {
+                crate::focus::request_end();
             } else if event.id == status_id {
                 crate::overlay::banner(
                     "TouchGrass agent is running",
@@ -97,6 +106,8 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     }
 
+    // SAFETY: this timer was created on the current thread.
+    unsafe { KillTimer(std::ptr::null_mut(), timer) };
     crate::hosts::clear();
     drop(tray); // remove the tray icon now rather than leaving a ghost
     if stop_requested {

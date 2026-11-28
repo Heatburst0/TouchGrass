@@ -66,6 +66,10 @@ fun FocusScreen(
     val suggestions by viewModel.blockSuggestions.collectAsState()
     val quotaRows by viewModel.quotaRows.collectAsState()
     val autoFocusTargets by viewModel.autoFocusTargets.collectAsState()
+    val laptopCountdowns by viewModel.laptopCountdowns.collectAsState()
+    val skippingCountdowns by viewModel.skippingCountdowns.collectAsState()
+    val countdownError by viewModel.countdownError.collectAsState()
+    val autoFocusWeek by viewModel.autoFocusWeek.collectAsState()
     val laptopStatus by viewModel.laptopStatus.collectAsState()
     // Track the open row by id so the sheet shows fresh data when sync fills in detail.
     var openRecordId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -81,6 +85,10 @@ fun FocusScreen(
 
     // Accessibility must be on for any blocking to work.
     val context = LocalContext.current
+    LaunchedEffect(countdownError) {
+        countdownError?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show() }
+        viewModel.countdownError.value = null
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     var accessibilityOn by remember { mutableStateOf(isAccessibilityEnabled(context)) }
     DisposableEffect(lifecycleOwner) {
@@ -95,10 +103,10 @@ fun FocusScreen(
 
     // 1-second tick so countdowns update live; stops once the session is Done.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(active) {
-        while (active != null) {
+    LaunchedEffect(active, laptopCountdowns) {
+        while (active != null || laptopCountdowns.isNotEmpty()) {
             now = System.currentTimeMillis()
-            if (focusPhaseAt(active, now) is FocusPhase.Done) break
+            if (focusPhaseAt(active, now) is FocusPhase.Done && laptopCountdowns.isEmpty()) break
             delay(1000)
         }
         now = System.currentTimeMillis()
@@ -115,6 +123,12 @@ fun FocusScreen(
                 delay(60_000)
                 viewModel.refreshQuotaUsage()
             }
+        }
+    }
+
+    LaunchedEffect(lifecycleOwner, viewModel) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.observeAutoFocus()
         }
     }
 
@@ -184,10 +198,27 @@ fun FocusScreen(
             FocusPhase.Done -> DoneCard(violations = viewModel.violations, onClear = { viewModel.clearToIdle() })
         }
 
+        laptopCountdowns.forEach { row ->
+            LaptopCountdownCard(
+                row = row,
+                nowMs = now,
+                skipping = row.skipRequested || (row.deviceId to row.shownAt) in skippingCountdowns,
+                onSkip = { viewModel.skipCountdown(row) }
+            )
+        }
+
         FocusSection(
             label = "Automatic focus",
             explanation = "Let focus start by itself — at set times, or when you open a work project on your laptop."
         ) {
+            if (autoFocusWeek.kept > 0 || autoFocusWeek.skipped > 0) {
+                Text(
+                    "This week: ${autoFocusWeek.kept} auto-starts kept · ${autoFocusWeek.skipped} skipped",
+                    color = TextSecondary,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(10.dp))
+            }
             AutomaticFocusTiles(
                 scheduleCount = schedules.count { it.enabled },
                 schedulesOpen = schedulesOpen,

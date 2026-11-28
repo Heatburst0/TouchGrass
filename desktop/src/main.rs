@@ -1,5 +1,6 @@
 mod autofocus;
 mod config;
+mod countdown;
 mod enforce;
 mod focus;
 mod hosts;
@@ -190,6 +191,7 @@ fn focus_cmd(minutes: i64, cycles: i64, break_min: i64, block_sites: bool) -> Re
         broadcast: false,
         label: None,
         source: None,
+        auto_threshold_min: None,
     };
     // Pump Win32 messages on this thread so the on-screen timer can draw.
     overlay::run_blocking(move || run_session(&sb, &device_id, &scfg))
