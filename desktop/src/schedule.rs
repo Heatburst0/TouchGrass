@@ -33,6 +33,26 @@ fn sample_due(last: &mut Instant, now: Instant) -> bool {
     true
 }
 
+fn recover_session(
+    sb: &crate::supabase::Supabase,
+    device_id: &str,
+    pending: &mut bool,
+) -> Option<crate::focus::ResumeState> {
+    match crate::focus::recover(sb, device_id) {
+        Ok(state) => {
+            *pending = false;
+            if state.is_none() {
+                crate::hosts::clear();
+            }
+            state
+        }
+        Err(e) => {
+            crate::log_line(&format!("session recovery (will retry): {e:#}"));
+            None
+        }
+    }
+}
+
 /// Sample activity every five seconds; poll schedules/policy separately and
 /// sync usage/targets each minute. Sessions take over sampling while they run.
 pub fn watch(cfg: &mut Config) -> Result<()> {
@@ -41,16 +61,10 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     println!("Watching schedules + live sessions as \"{name}\"… (Ctrl+C to stop)");
 
     let sb = crate::supabase::Supabase::new(&cfg.supabase_url, &cfg.anon_key);
-    let mut recovered = match crate::focus::recover(&sb, &device_id) {
-        Ok(state) => state,
-        Err(e) => {
-            crate::log_line(&format!("session recovery: {e:#}"));
-            None
-        }
-    };
-    if recovered.is_none() {
-        crate::hosts::clear();
-    }
+    // On a read error keep any existing block and retry; clear only after a
+    // successful read shows nothing to resume.
+    let mut recover_pending = true;
+    let mut recovered = recover_session(&sb, &device_id, &mut recover_pending);
     crate::connection::start(cfg.clone(), sb.clone(), device_id.clone());
     let mut last_heartbeat = Instant::now();
     let mut handled_live: Option<String> = None;
@@ -74,6 +88,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     let mut pending_schedule: Option<(DateTime<Utc>, String, SessionConfig)> = None;
 
     loop {
+        if recover_pending {
+            recovered = recover_session(&sb, &device_id, &mut recover_pending);
+        }
         if let Some(state) = recovered.take() {
             rebuild_checked = true;
             let id = state.started_at.clone();
@@ -92,7 +109,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             last_sample = Instant::now();
             continue;
         }
-        if !rebuild_checked && sb.access_token().is_ok() {
+        if !rebuild_checked && !recover_pending && sb.access_token().is_ok() {
             rebuild_checked = true;
             match crate::focus::rebuild(&sb, &device_id) {
                 Ok(state) => recovered = state,

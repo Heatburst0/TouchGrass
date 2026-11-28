@@ -28,6 +28,9 @@ pub(crate) struct ResumeState {
     pub armed: bool,
     #[serde(skip)]
     pub guard_device: Option<String>,
+    /// Set once the owner was compared against a signed-in account.
+    #[serde(skip)]
+    owner_checked: bool,
     pub config: SessionConfig,
     pub started_at: String,
     pub planned_end: DateTime<Utc>,
@@ -93,6 +96,7 @@ impl ResumeState {
             version: 1,
             armed: false,
             guard_device: None,
+            owner_checked: false,
             config: cfg.clone(),
             started_at,
             planned_end: end,
@@ -166,6 +170,31 @@ impl ResumeState {
     pub fn settle(&mut self, _sb: &Supabase) -> Result<()> {
         super::outbox::enqueue(self)?;
         remove()
+    }
+
+    /// A snapshot resumed before sign-in skipped the account check; run it once a
+    /// token exists. Another account's session ends quietly and is never recorded.
+    pub fn retire_if_other_user(&mut self, sb: &Supabase) -> Result<bool> {
+        if self.owner_checked {
+            return Ok(false);
+        }
+        let Ok(user) = sb.current_user_id() else {
+            return Ok(false);
+        };
+        self.owner_checked = true;
+        match self.user_id.as_deref() {
+            Some(owner) if owner != user => {}
+            Some(_) => return Ok(false),
+            None => {
+                self.user_id = Some(user);
+                return Ok(false);
+            }
+        }
+        // Disarm before any fallible operation: this account must never record it.
+        self.armed = false;
+        crate::log_line("Ending resumed enforcement: session belongs to another account");
+        remove()?;
+        Ok(true)
     }
 }
 
@@ -289,12 +318,14 @@ pub(super) fn remove() -> Result<()> {
 
 pub(crate) fn recover(sb: &Supabase, device: &str) -> Result<Option<ResumeState>> {
     let path = Config::dir()?.join("session.json");
-    let state = match fs::read_to_string(&path) {
-        Ok(text) => decode(&text, sb.current_user_id().ok().as_deref()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => Err(e.into()),
+    let text = read_snapshot(
+        || fs::read_to_string(&path),
+        || std::thread::sleep(std::time::Duration::from_millis(100)),
+    )?;
+    let Some(text) = text else {
+        return Ok(None);
     };
-    match state {
+    match decode(&text, sb.current_user_id().ok().as_deref()) {
         Ok(mut state) => {
             if state.terminal.is_some() {
                 state.settle(sb)?;
@@ -310,25 +341,65 @@ pub(crate) fn recover(sb: &Supabase, device: &str) -> Result<Option<ResumeState>
     }
 }
 
+/// Only a successfully read snapshot is eligible for decode/quarantine.
+fn read_snapshot(
+    mut read: impl FnMut() -> std::io::Result<String>,
+    mut pause: impl FnMut(),
+) -> std::io::Result<Option<String>> {
+    let mut attempt = 1;
+    loop {
+        match read() {
+            Ok(text) => return Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if attempt >= 5 => return Err(e),
+            Err(_) => pause(),
+        }
+        attempt += 1;
+    }
+}
+
+fn rebuild_allowed(
+    row: &crate::supabase::ActiveSession,
+    device: &str,
+    pending: &std::collections::HashSet<String>,
+    now: DateTime<Utc>,
+) -> bool {
+    row.is_live(now)
+        && !pending
+            .iter()
+            .any(|start| super::same_start(row.started_at.as_deref(), start))
+        && (row.origin_device_id.as_deref() == Some(device)
+            || row
+                .config
+                .get("strict")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
+}
+
+fn unexpired_rebuild(state: ResumeState, now: DateTime<Utc>) -> Option<ResumeState> {
+    (state.remaining(now) > 0).then_some(state)
+}
+
 pub(crate) fn rebuild(sb: &Supabase, device: &str) -> Result<Option<ResumeState>> {
+    if let Err(e) = super::outbox::retry(sb) {
+        crate::log_line(&format!("outbox retry before rebuild: {e:#}"));
+    }
+    let pending = super::outbox::pending_starts()?;
     if let Some(row) = sb.get_active_session()? {
-        if row.is_live(Utc::now())
-            && (row.origin_device_id.as_deref() == Some(device)
-                || row
-                    .config
-                    .get("strict")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true))
-        {
+        let now = Utc::now();
+        if rebuild_allowed(&row, device, &pending, now) {
             let policy = crate::resolve_policy(sb, &Config::load()?);
             let mut cfg = crate::schedule::session_from_config(&row.config, &policy);
             cfg.remote_start.clone_from(&row.started_at);
-            return Ok(Some(ResumeState::new(
-                &cfg,
-                row.started_at.context("missing start")?,
-                Some(sb.current_user_id()?),
-                false,
-            )?));
+            return Ok(unexpired_rebuild(
+                ResumeState::new(
+                    &cfg,
+                    row.started_at.context("missing start")?,
+                    Some(sb.current_user_id()?),
+                    false,
+                )?,
+                now,
+            ));
         }
     }
     Ok(None)

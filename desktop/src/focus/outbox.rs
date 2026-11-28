@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     sync::{Mutex, OnceLock},
 };
@@ -102,6 +102,42 @@ pub(crate) fn retry(sb: &Supabase) -> Result<()> {
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Start times of finalized sessions not yet delivered, so a restart can't rebuild
+/// them from a still-active shared row. Includes entries retained only in memory.
+pub(super) fn pending_starts() -> Result<HashSet<String>> {
+    let mut starts: HashSet<_> = memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|pending| pending.record.started_at.clone())
+        .collect();
+    let entries = match fs::read_dir(Config::dir()?.join("outbox")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(starts),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            // The background retry may have just delivered this entry.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // retry() keeps reporting an undecodable entry; it must not block recovery.
+        match serde_json::from_str::<Pending>(&text) {
+            Ok(pending) => {
+                starts.insert(pending.record.started_at);
+            }
+            Err(e) => crate::log_line(&format!("unreadable outbox entry skipped: {e}")),
+        }
+    }
+    Ok(starts)
 }
 
 #[cfg(test)]

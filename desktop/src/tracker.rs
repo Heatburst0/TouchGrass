@@ -99,6 +99,11 @@ impl WindowInfo {
     }
 }
 
+/// Pure rule behind [Tracker::engaged].
+fn engaged_at(last_input: Option<Instant>, now: Instant) -> bool {
+    last_input.is_some_and(|at| now.saturating_duration_since(at) <= IDLE_CUTOFF)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,9 +135,4 @@ mod tests {
         window.original_app.clear();
         assert_eq!(window.display_name(), "Intellij Idea");
     }
-}
-
-/// Pure rule behind [Tracker::engaged].
-fn engaged_at(last_input: Option<Instant>, now: Instant) -> bool {
-    last_input.is_some_and(|at| now.saturating_duration_since(at) <= IDLE_CUTOFF)
 }

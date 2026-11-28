@@ -148,3 +148,71 @@ fn corrupt_and_foreign_files_are_rejected_and_terminal_state_survives() {
         s.record_id
     );
 }
+
+#[test]
+fn snapshot_read_retries_transient_errors_and_never_treats_them_as_corrupt() {
+    use std::io::{Error, ErrorKind};
+    let mut calls = 0;
+    let mut pauses = 0;
+    let text = read_snapshot(
+        || {
+            calls += 1;
+            if calls < 3 {
+                Err(Error::from(ErrorKind::PermissionDenied))
+            } else {
+                Ok("{}".into())
+            }
+        },
+        || pauses += 1,
+    )
+    .expect("recovered read");
+    assert_eq!((text.as_deref(), pauses), (Some("{}"), 2));
+
+    let mut calls = 0;
+    let err = read_snapshot(
+        || {
+            calls += 1;
+            Err(Error::from(ErrorKind::PermissionDenied))
+        },
+        || {},
+    )
+    .expect_err("persistent read error surfaces instead of quarantine");
+    assert_eq!((err.kind(), calls), (ErrorKind::PermissionDenied, 5));
+
+    let missing = read_snapshot(|| Err(Error::from(ErrorKind::NotFound)), || {});
+    assert!(missing.expect("missing file").is_none());
+}
+
+#[test]
+fn rebuild_skips_pending_finalizations_foreign_rows_and_expired_plans() {
+    let started = "2026-11-28T10:00:00Z";
+    let now = DateTime::parse_from_rfc3339("2026-11-28T10:05:00Z")
+        .expect("date")
+        .with_timezone(&Utc);
+    let row = |origin: &str, strict: bool| -> crate::supabase::ActiveSession {
+        serde_json::from_value(serde_json::json!({
+            "active": true,
+            "started_at": started,
+            "origin_device_id": origin,
+            "config": {"focusBlockMin": 25, "cycles": 1, "strict": strict},
+        }))
+        .expect("row")
+    };
+    let none = std::collections::HashSet::new();
+    assert!(rebuild_allowed(&row("laptop", false), "laptop", &none, now));
+    assert!(rebuild_allowed(&row("phone", true), "laptop", &none, now));
+    assert!(!rebuild_allowed(&row("phone", false), "laptop", &none, now));
+    // Ended locally but the clear is still queued: must not be resurrected.
+    let pending = std::collections::HashSet::from(["2026-11-28T15:30:00+05:30".to_string()]);
+    assert!(!rebuild_allowed(
+        &row("laptop", false),
+        "laptop",
+        &pending,
+        now
+    ));
+
+    let s = state();
+    assert!(unexpired_rebuild(state(), s.planned_end - Duration::seconds(1)).is_some());
+    assert!(unexpired_rebuild(state(), s.planned_end).is_none());
+    assert!(unexpired_rebuild(state(), s.planned_end + Duration::seconds(60)).is_none());
+}

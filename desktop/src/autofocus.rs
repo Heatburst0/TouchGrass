@@ -187,7 +187,7 @@ mod tests {
 
     fn sample(state: &mut AutoFocus, now: i64, secs: i64, active: bool, t: &WorkTarget) -> bool {
         state
-            .observe(now, secs, active, "code.exe", None, &[t.clone()])
+            .observe(now, secs, active, "code.exe", None, std::slice::from_ref(t))
             .is_some()
     }
 
@@ -258,18 +258,18 @@ mod tests {
         assert!(!sample(&mut s, 55, 55, true, &t));
         assert!(s.fire_now(&t.id));
         assert!(!s.fire_now(&t.id));
-        assert!(s.upcoming("code", None, &[t.clone()]).is_none());
+        assert!(s.upcoming("code", None, std::slice::from_ref(&t)).is_none());
         s.defer(&t.id);
         assert!(!sample(&mut s, 115, 60, true, &t));
         assert_eq!(
-            s.upcoming("code", None, &[t.clone()])
+            s.upcoming("code", None, std::slice::from_ref(&t))
                 .unwrap()
                 .remaining_secs,
             5
         );
         assert!(sample(&mut s, 120, 5, true, &t));
         s.session_finished(180);
-        assert!(s.upcoming("code", None, &[t.clone()]).is_none());
+        assert!(s.upcoming("code", None, std::slice::from_ref(&t)).is_none());
         assert!(!s.fire_now(&t.id));
     }
 
@@ -323,7 +323,7 @@ mod tests {
         let t = target();
         assert!(!sample(&mut s, 55, 55, true, &t));
         assert!(s
-            .observe(150, 95, true, "browser", None, &[t.clone()])
+            .observe(150, 95, true, "browser", None, std::slice::from_ref(&t))
             .is_none());
         assert!(!sample(&mut s, 155, 5, true, &t));
         assert!(sample(&mut s, 210, 55, true, &t));
@@ -373,7 +373,14 @@ mod tests {
         assert!(!matches_target(&t, "browser", Some("TouchGrass")));
         let mut s = AutoFocus::default();
         assert!(s
-            .observe(60, 60, true, "code", Some("other"), &[t.clone()])
+            .observe(
+                60,
+                60,
+                true,
+                "code",
+                Some("other"),
+                std::slice::from_ref(&t)
+            )
             .is_none());
         t.project = Some("".into());
         assert!(matches_target(&t, "code", None));

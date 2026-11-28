@@ -12,6 +12,10 @@ pub(crate) fn run_resumed(
     publish: bool,
     mut state: resume::ResumeState,
 ) -> Result<bool> {
+    if state.retire_if_other_user(sb)? {
+        hosts::clear();
+        return Ok(false);
+    }
     state.armed = true;
     state.guard_device = Some(device.to_string());
     let stopped = if cfg.watch_remote_stop && state.observed_active {
@@ -237,6 +241,9 @@ pub(super) fn run_inner(
         first_resume_sample = false;
         let mut phase_left = block_secs;
         while phase_left > 0 {
+            if state.retire_if_other_user(sb)? {
+                return Ok(());
+            }
             let interval = Duration::from_secs(SAMPLE_SECS.min(phase_left) as u64);
             let sample_start = Instant::now();
             if !first_sample && remote.wait_sample(sb, cfg.watch_remote_stop, interval) {

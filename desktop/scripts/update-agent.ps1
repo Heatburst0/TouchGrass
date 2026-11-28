@@ -20,10 +20,23 @@ function Restart-PreviousAgent {
     }
     throw 'The previous agent task is not Running. Start TouchGrassAgent in Task Scheduler.'
 }
+function Test-AgentAlive {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    return [bool]($task -and $task.State -eq 'Running' -and
+        (Get-Process touchgrass-agent -ErrorAction SilentlyContinue))
+}
+function Test-ResumeAware([string]$exe) {
+    # Agents that resume sessions reference session.json; older ones end the session.
+    if (-not (Test-Path -LiteralPath $exe)) { return $true }
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+    return $text.Contains('session.json')
+}
 try {
     $desktop = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
     $sessionPath = Join-Path $env:APPDATA 'touchgrass\session.json'
     $log = Join-Path $env:APPDATA 'touchgrass\agent.log'
+    $installedExe = Join-Path $desktop 'target\release\touchgrass-agent.exe'
+    $backupExe = "$installedExe.bak"
     $expectedResume = $false
     if (Test-Path -LiteralPath $sessionPath) {
         try {
@@ -37,7 +50,7 @@ try {
         } catch {
             Write-Host 'Session state could not be read; the agent will validate it on restart.' -ForegroundColor Yellow
         }
-    } elseif (Get-Process touchgrass-agent -ErrorAction SilentlyContinue) {
+    } elseif ((Get-Process touchgrass-agent -ErrorAction SilentlyContinue) -and -not (Test-ResumeAware $installedExe)) {
         Write-Host 'If a focus session is running, this update will end it (this happens only once). Finish the session first, or continue anyway?' -ForegroundColor Yellow
         if ((Read-Host 'Continue? [y/N]') -notmatch '^(?i)y(es)?$') { return }
     }
@@ -50,7 +63,6 @@ try {
     } finally { Pop-Location }
     $stagedExe = Join-Path $staging 'release\touchgrass-agent.exe'
     if (-not (Test-Path -LiteralPath $stagedExe)) { throw 'Staged executable missing. The running agent was left untouched.' }
-    $installedExe = Join-Path $desktop 'target\release\touchgrass-agent.exe'
     New-Item -ItemType Directory -Force -Path (Split-Path $installedExe) | Out-Null
     # A session may have started or ended during the build.
     $expectedResume = $false
@@ -65,6 +77,9 @@ try {
     $processes = Get-Process touchgrass-agent -ErrorAction SilentlyContinue
     $processes | Stop-Process -Force
     $processes | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $installedExe) {
+        Copy-Item -LiteralPath $installedExe -Destination $backupExe -Force
+    }
     $replaced = $false
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         try {
@@ -84,6 +99,30 @@ try {
     }
     Start-ScheduledTask -TaskName $taskName
     $stopped = $false
+    $alive = $false
+    for ($i = 0; $i -lt 10 -and -not $alive; $i++) {
+        Start-Sleep -Seconds 1
+        $alive = Test-AgentAlive
+    }
+    if ($alive) {
+        # Catch an agent that starts and then exits right away.
+        Start-Sleep -Seconds 2
+        $alive = Test-AgentAlive
+    }
+    if (-not $alive) {
+        $stopped = $true
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $processes = Get-Process touchgrass-agent -ErrorAction SilentlyContinue
+        $processes | Stop-Process -Force -ErrorAction SilentlyContinue
+        $processes | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $backupExe)) { throw "The new agent didn't start and no previous version was found to restore." }
+        Copy-Item -LiteralPath $backupExe -Destination $installedExe -Force
+        Restart-PreviousAgent
+        $stopped = $false
+        Write-Host "The new agent didn't start; the previous version was restored." -ForegroundColor Red
+        Read-Host 'Press Enter to close'
+        return
+    }
     $resumeMatch = $null
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Seconds 1

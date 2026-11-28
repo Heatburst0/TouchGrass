@@ -30,7 +30,7 @@ pub struct SessionConfig {
 
 mod control;
 mod resume;
-pub(crate) use resume::{rebuild, recover};
+pub(crate) use resume::{rebuild, recover, ResumeState};
 mod outbox;
 pub(crate) use outbox::retry as retry_outbox;
 mod runner;
@@ -280,7 +280,7 @@ pub fn run_session_started(
         Ok(None) => {}
         Err(e) => {
             crate::log_line(&format!("session recovery before start: {e:#}"));
-            hosts::clear();
+            return Err(e);
         }
     }
     runner::run_inner(sb, device_id, cfg, publish_status, on_started, None)

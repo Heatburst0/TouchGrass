@@ -1,6 +1,14 @@
 //! Network maintenance stays independent of offline enforcement and session sampling.
-use crate::{config::Config, supabase::Supabase};
+use crate::{config::Config, overlay::Tone, supabase::Supabase};
 use std::time::{Duration, Instant};
+
+const SIGN_IN_TITLE: &str = "TouchGrass needs you to sign in again";
+const SIGN_IN_BODY: &str = "Run touchgrass-agent login";
+
+/// Errors that retrying cannot fix: the user must sign in again.
+fn needs_sign_in(error: &str) -> bool {
+    error.contains("sign-in expired") || error.contains("not signed in")
+}
 
 pub(crate) fn start(mut cfg: Config, mut sb: Supabase, device: String) {
     std::thread::spawn(move || {
@@ -9,6 +17,7 @@ pub(crate) fn start(mut cfg: Config, mut sb: Supabase, device: String) {
         let mut auth_backoff = 1;
         let mut sync_backoff = 5;
         let mut maintenance_due = Instant::now();
+        let mut signin_notified = false;
         loop {
             if Instant::now() >= auth_due {
                 match crate::authed(&mut cfg) {
@@ -18,6 +27,7 @@ pub(crate) fn start(mut cfg: Config, mut sb: Supabase, device: String) {
                             crate::realtime::start(&cfg.supabase_url, &cfg.anon_key, &token);
                         }
                         auth_backoff = 1;
+                        signin_notified = false;
                         auth_due = Instant::now() + Duration::from_secs(25 * 60);
                         sync_due = Instant::now();
                         maintenance_due = Instant::now();
@@ -26,6 +36,11 @@ pub(crate) fn start(mut cfg: Config, mut sb: Supabase, device: String) {
                         crate::log_line(&format!(
                             "auth retry (offline enforcement continues): {e:#}"
                         ));
+                        if !signin_notified && needs_sign_in(&format!("{e:#}")) {
+                            signin_notified = true;
+                            crate::overlay::banner(SIGN_IN_TITLE, SIGN_IN_BODY, Tone::Warn);
+                            crate::notify::toast(SIGN_IN_TITLE, SIGN_IN_BODY);
+                        }
                         auth_due = Instant::now() + Duration::from_secs(auth_backoff);
                         // Retry throughout logon and after the initial two-minute window.
                         auth_backoff = (auth_backoff * 2).min(30);
