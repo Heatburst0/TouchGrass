@@ -81,6 +81,11 @@ fn main() -> Result<()> {
 
 /// Append an error to agent.log — the `run` agent is hidden, so stderr goes nowhere.
 fn log_error(e: &anyhow::Error) {
+    log_line(&format!("{e:#}"));
+}
+
+/// Append one timestamped line to agent.log (never credentials or window titles).
+pub(crate) fn log_line(line: &str) {
     let Ok(path) = Config::log_path() else { return };
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -89,7 +94,7 @@ fn log_error(e: &anyhow::Error) {
     {
         let _ = writeln!(
             file,
-            "{} {e:#}",
+            "{} {line}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
         );
     }

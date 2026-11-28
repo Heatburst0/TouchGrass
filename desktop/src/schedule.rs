@@ -213,8 +213,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
 
             // 1) A live session started on another device (phone "sync to laptop").
             if let Ok(Some(a)) = sb.get_active_session() {
-                if a.active
-                    && a.started_at.is_some()
+                if a.is_live(Utc::now())
                     && a.started_at != handled_live
                     && a.origin_device_id.as_deref() != Some(device_id.as_str())
                 {
@@ -288,11 +287,13 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             &targets,
         ) {
             if started.elapsed() < Duration::from_secs(SYNC_SECS) {
+                autofocus.defer(&target.id); // targets may still be loading — retry shortly
                 continue;
             }
             // Recheck immediately before starting; an unknown live state is skipped too.
+            // An uncleared row past its planned end is stale and must not block forever.
             match sb.get_active_session() {
-                Ok(Some(a)) if a.active => {
+                Ok(Some(a)) if a.is_live(Utc::now()) => {
                     autofocus.defer(&target.id); // another session is running — retry later
                     continue;
                 }
@@ -303,6 +304,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 }
                 _ => {}
             }
+            crate::log_line(&format!("auto-focus started: {}", target.label));
             let scfg = auto_session_config(&target, &policy);
             overlay::banner(
                 &format!("Auto-focus: {}", target.label),

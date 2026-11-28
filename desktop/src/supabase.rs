@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -376,6 +376,32 @@ pub struct ActiveSession {
     pub config: Value,
 }
 
+/// Extra time past the planned end before an uncleared row counts as stale.
+const STALE_SLACK_SECS: i64 = 120;
+
+impl ActiveSession {
+    /// Running right now: active AND before its planned end. The owner clears the row
+    /// when it finishes, but a killed app or failed network write leaves `active=true`
+    /// forever — that must not block auto-focus or be joined hours later.
+    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+        let Some(started) = self
+            .started_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        else {
+            return false;
+        };
+        let get = |k: &str, d: i64| self.config.get(k).and_then(Value::as_i64).unwrap_or(d);
+        let cycles = get("cycles", 1).max(1);
+        let planned_min =
+            get("focusBlockMin", 25).max(1) * cycles + get("breakMin", 5).max(0) * (cycles - 1);
+        let end = started.with_timezone(&Utc)
+            + Duration::minutes(planned_min)
+            + Duration::seconds(STALE_SLACK_SECS);
+        self.active && now < end
+    }
+}
+
 fn expect_ok(resp: reqwest::blocking::Response, what: &str) -> Result<()> {
     if resp.status().is_success() {
         Ok(())
@@ -430,5 +456,25 @@ mod tests {
         assert!(!target.enabled && !target.block_sites && !target.block_phone);
         assert_eq!(target.project.as_deref(), Some("TouchGrass"));
         assert_eq!((target.auto_focus_after_min, target.focus_min), (2, 25));
+    }
+
+    #[test]
+    fn uncleared_session_row_stops_counting_after_its_planned_end() {
+        let row: ActiveSession = serde_json::from_value(json!({
+            "active": true, "started_at": "2026-11-28T10:00:00.123+00:00",
+            "config": {"focusBlockMin": 25, "breakMin": 5, "cycles": 2},
+        }))
+        .unwrap();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        // 2×25 focus + 1×5 break = 55 min, plus slack.
+        assert!(row.is_live(at("2026-11-28T10:56:00Z")));
+        assert!(!row.is_live(at("2026-11-28T10:58:00Z")));
+        let cleared = ActiveSession {
+            active: false,
+            ..row
+        };
+        assert!(!cleared.is_live(at("2026-11-28T10:01:00Z")));
+        let no_start: ActiveSession = serde_json::from_value(json!({"active": true})).unwrap();
+        assert!(!no_start.is_live(at("2026-11-28T10:01:00Z")));
     }
 }
