@@ -7,20 +7,10 @@ import io.github.jan.supabase.postgrest.from
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import timber.log.Timber
 import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
-
-@Serializable
-private data class ActiveUpsert(
-    val active: Boolean,
-    val started_at: String,
-    val origin_device_id: String,
-    val config: JsonObject
-)
 
 @Serializable
 private data class ActiveClear(val active: Boolean)
@@ -38,26 +28,8 @@ class ActiveSessionRepository @Inject constructor(
     private val deviceIdentity: DeviceIdentity,
     @ApplicationScope private val scope: CoroutineScope
 ) {
-    fun broadcast(focusMin: Int, breakMin: Int, cycles: Int, blockSites: Boolean, strict: Boolean = false) {
-        if (!auth.isConfigured) return
-        scope.launch {
-            runCatching {
-                val d = deviceIdentity.current()
-                val config = JsonObject(
-                    mapOf(
-                        "focusBlockMin" to JsonPrimitive(focusMin),
-                        "breakMin" to JsonPrimitive(breakMin),
-                        "cycles" to JsonPrimitive(cycles),
-                        "blockSites" to JsonPrimitive(blockSites),
-                        "strict" to JsonPrimitive(strict)
-                    )
-                )
-                supabase.from("active_sessions").upsert(
-                    ActiveUpsert(true, Instant.now().toString(), d.id, config)
-                )
-            }.onFailure { Timber.tag("Sync").w(it, "active session broadcast failed") }
-        }
-    }
+    // Starting/broadcasting lives in FocusSessionBroadcast, which writes the exact
+    // session start that clear() matches on.
 
     fun clear(startAt: Long) {
         if (!auth.isConfigured) return

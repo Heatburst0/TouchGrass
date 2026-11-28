@@ -10,8 +10,10 @@ struct Event {
     attempts: u8,
     due: Instant,
 }
+/// 401 is retryable: an expired access token is refreshed before the next attempt.
 fn retry(status: Option<u16>, attempts: u8) -> bool {
-    attempts < 10 && !status.is_some_and(|s| (400..500).contains(&s) && s != 408 && s != 429)
+    attempts < 10
+        && !status.is_some_and(|s| (400..500).contains(&s) && ![401, 408, 429].contains(&s))
 }
 pub fn event(sb: &Supabase, device: &str, target: &WorkTarget, kind: &'static str) {
     static QUEUE: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
@@ -66,10 +68,10 @@ mod tests {
     use super::*;
     #[test]
     fn permanent_errors_and_attempt_limit_stop_retries() {
-        for status in [400, 401, 403, 404, 409, 422] {
+        for status in [400, 403, 404, 409, 422] {
             assert!(!retry(Some(status), 1));
         }
-        for status in [None, Some(408), Some(429), Some(500), Some(503)] {
+        for status in [None, Some(401), Some(408), Some(429), Some(500), Some(503)] {
             assert!(retry(status, 9));
             assert!(!retry(status, 10));
         }
