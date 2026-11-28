@@ -44,7 +44,7 @@ fn default_allowed_apps() -> Vec<String> {
 }
 
 impl Config {
-    fn dir() -> Result<PathBuf> {
+    pub(crate) fn dir() -> Result<PathBuf> {
         Ok(dirs::config_dir()
             .context("could not resolve a config directory")?
             .join("touchgrass"))

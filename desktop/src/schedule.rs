@@ -40,11 +40,21 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     let name = gethostname::gethostname().to_string_lossy().to_string();
     println!("Watching schedules + live sessions as \"{name}\"… (Ctrl+C to stop)");
 
-    let mut sb = crate::authed(cfg)?;
-    let _ = sb.upsert_device(&device_id, &name);
+    let sb = crate::supabase::Supabase::new(&cfg.supabase_url, &cfg.anon_key);
+    let mut recovered = match crate::focus::recover(&sb, &device_id) {
+        Ok(state) => state,
+        Err(e) => {
+            crate::log_line(&format!("session recovery: {e:#}"));
+            None
+        }
+    };
+    if recovered.is_none() {
+        crate::hosts::clear();
+    }
+    crate::connection::start(cfg.clone(), sb.clone(), device_id.clone());
     let mut last_heartbeat = Instant::now();
-    let mut last_auth = Instant::now();
     let mut handled_live: Option<String> = None;
+    let mut rebuild_checked = false;
     let mut tracker = Tracker::new();
     let mut seen_apps: HashSet<String> = HashSet::new();
     let mut pending_apps: HashMap<String, String> = HashMap::new();
@@ -64,6 +74,37 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
     let mut pending_schedule: Option<(DateTime<Utc>, String, SessionConfig)> = None;
 
     loop {
+        if let Some(state) = recovered.take() {
+            rebuild_checked = true;
+            let id = state.started_at.clone();
+            let session_cfg = state.config.clone();
+            let publish = state.publish_status;
+            match crate::focus::run_resumed(&sb, &device_id, &session_cfg, publish, state) {
+                Ok(ran) => {
+                    if ran {
+                        handled_live = Some(id);
+                    }
+                }
+                Err(e) => crate::log_line(&format!("resume failed: {e:#}")),
+            }
+            autofocus.session_finished(started.elapsed().as_secs() as i64);
+            tracker = Tracker::new();
+            last_sample = Instant::now();
+            continue;
+        }
+        if !rebuild_checked && sb.access_token().is_ok() {
+            rebuild_checked = true;
+            match crate::focus::rebuild(&sb, &device_id) {
+                Ok(state) => recovered = state,
+                Err(e) => {
+                    rebuild_checked = false;
+                    crate::log_line(&format!("remote recovery: {e:#}"));
+                }
+            }
+            if recovered.is_some() {
+                continue;
+            }
+        }
         let interval = Duration::from_secs(SAMPLE_SECS);
         for event in realtime::wait(interval.saturating_sub(last_sample.elapsed())) {
             match event {
@@ -189,25 +230,6 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         if last_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(POLL_SECS)) {
             last_poll = Some(Instant::now());
             countdown_sync.update(&sb, countdown.row.as_ref(), countdown.row.is_some());
-            // Access tokens expire (~1h); re-auth periodically.
-            if last_auth.elapsed() >= Duration::from_secs(25 * 60) {
-                match crate::authed(cfg) {
-                    Ok(c) => {
-                        sb = c;
-                        last_auth = Instant::now();
-                        let _ = sb.upsert_device(&device_id, &name);
-                    }
-                    Err(e) => {
-                        eprintln!("re-auth failed: {e}");
-                        crate::overlay::banner(
-                            "TouchGrass can't reach your account",
-                            &format!("{e:#}"),
-                            crate::overlay::Tone::Bad,
-                        );
-                    }
-                }
-            }
-
             policy = crate::resolve_policy(&sb, cfg);
 
             // Passively discover foreground apps so the phone's rules picker fills in
@@ -292,8 +314,8 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                         block_sites: true, // scheduled desktop sessions enforce the policy's site list
                         watch_remote_stop: false,
                         broadcast: false,
-                        label: None,
-                        source: None,
+                        label: Some(title.clone()),
+                        source: Some("SCHEDULED".into()),
                         auto_threshold_min: None,
                     };
                     pending_schedule = Some((at, title, scfg));
@@ -431,7 +453,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
 }
 
 /// Build a session from the phone's active_sessions.config + this laptop's policy.
-fn session_from_config(config: &serde_json::Value, p: &Policy) -> SessionConfig {
+pub(crate) fn session_from_config(config: &serde_json::Value, p: &Policy) -> SessionConfig {
     let get = |k: &str, d: i64| config.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
     let block_sites = config
         .get("blockSites")

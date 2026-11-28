@@ -1,47 +1,119 @@
-# Rebuilds the TouchGrass laptop agent from source and restarts it — one step.
-# Double-click update-agent.cmd (next to this file), or run:
-#     powershell -ExecutionPolicy Bypass -File .\update-agent.ps1
-# Asks for admin itself: the agent runs elevated, so only an elevated shell can stop it.
-
-$ErrorActionPreference = "Stop"
-$taskName = "TouchGrassAgent"
-$desktop = Resolve-Path (Join-Path $PSScriptRoot "..")
-
+﻿# Build without interrupting enforcement, then replace and restart the agent.
+$ErrorActionPreference = 'Stop'
+$taskName = 'TouchGrassAgent'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).
     IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`""
-    exit
-}
-
-try {
-    Write-Host "Stopping the running agent..."
-    Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | ForEach-Object {
-        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop } catch {}
+    try {
+        Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`""
+    } catch {
+        Write-Host 'Admin permission is needed to restart the agent. Nothing was changed.' -ForegroundColor Yellow
+        Read-Host 'Press Enter to close'
     }
-    Get-Process touchgrass-agent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
-    Write-Host "Building (cargo build --release)..."
+    return
+}
+function Restart-PreviousAgent {
+    Start-ScheduledTask -TaskName $taskName
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Seconds 1
+        if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') { return }
+    }
+    throw 'The previous agent task is not Running. Start TouchGrassAgent in Task Scheduler.'
+}
+try {
+    $desktop = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $sessionPath = Join-Path $env:APPDATA 'touchgrass\session.json'
+    $log = Join-Path $env:APPDATA 'touchgrass\agent.log'
+    $expectedResume = $false
+    if (Test-Path -LiteralPath $sessionPath) {
+        try {
+            $session = Get-Content -LiteralPath $sessionPath -Raw | ConvertFrom-Json
+            $end = [DateTimeOffset]::Parse($session.planned_end)
+            if ($end -gt [DateTimeOffset]::UtcNow -and -not $session.terminal -and -not $session.recorded) {
+                $expectedResume = $true
+                $label = if ($session.config.label) { $session.config.label } else { 'Focus' }
+                Write-Host "A focus session is running ($label · ends $($end.ToLocalTime().ToString('HH:mm'))). It keeps running while the new agent builds." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host 'Session state could not be read; the agent will validate it on restart.' -ForegroundColor Yellow
+        }
+    } elseif (Get-Process touchgrass-agent -ErrorAction SilentlyContinue) {
+        Write-Host 'If a focus session is running, this update will end it (this happens only once). Finish the session first, or continue anyway?' -ForegroundColor Yellow
+        if ((Read-Host 'Continue? [y/N]') -notmatch '^(?i)y(es)?$') { return }
+    }
+    $staging = Join-Path $desktop 'target\staging'
+    Write-Host 'Building the new agent (first build can take a few minutes; your focus session keeps running)…'
     Push-Location $desktop
     try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE) - the old agent is NOT running; fix the build and re-run." }
-    } finally {
-        Pop-Location
+        & "$env:USERPROFILE\.cargo\bin\cargo.exe" build --release --target-dir $staging
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE). The running agent was left untouched." }
+    } finally { Pop-Location }
+    $stagedExe = Join-Path $staging 'release\touchgrass-agent.exe'
+    if (-not (Test-Path -LiteralPath $stagedExe)) { throw 'Staged executable missing. The running agent was left untouched.' }
+    $installedExe = Join-Path $desktop 'target\release\touchgrass-agent.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path $installedExe) | Out-Null
+    # A session may have started or ended during the build.
+    $expectedResume = $false
+    if (Test-Path -LiteralPath $sessionPath) {
+        $session = Get-Content -LiteralPath $sessionPath -Raw | ConvertFrom-Json
+        $expectedResume = -not $session.terminal -and -not $session.recorded -and
+            [DateTimeOffset]::Parse($session.planned_end) -gt [DateTimeOffset]::UtcNow
     }
-
-    Write-Host "Re-registering and starting the agent..."
-    & (Join-Path $PSScriptRoot "install-agent.ps1")
-
-    Start-Sleep -Seconds 3
-    $state = (Get-ScheduledTask -TaskName $taskName).State
-    Write-Host ""
-    Write-Host "Agent task state: $state" -ForegroundColor $(if ($state -eq "Running") { "Green" } else { "Yellow" })
-    $log = Join-Path $env:APPDATA "touchgrass\agent.log"
-    if (Test-Path $log) {
-        Write-Host "Last log lines ($log):"
-        Get-Content $log -Tail 5
+    $logOffset = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+    $stopped = $true
+    Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | ForEach-Object { Stop-ScheduledTask -TaskName $taskName }
+    $processes = Get-Process touchgrass-agent -ErrorAction SilentlyContinue
+    $processes | Stop-Process -Force
+    $processes | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    $replaced = $false
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $stagedExe -Destination "$installedExe.new" -Force
+            Move-Item -LiteralPath "$installedExe.new" -Destination $installedExe -Force
+            $replaced = $true
+            break
+        } catch {
+            if ($attempt -lt 2) { Start-Sleep -Seconds 1 }
+        }
     }
+    if (-not $replaced) {
+        Restart-PreviousAgent
+        $stopped = $false
+        Write-Host "Couldn't replace the agent file. The previous version was restarted and your session continues." -ForegroundColor Red
+        return
+    }
+    Start-ScheduledTask -TaskName $taskName
+    $stopped = $false
+    $resumeMatch = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 1
+        if ($expectedResume -and (Test-Path -LiteralPath $log)) {
+            $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+            try {
+                if ($stream.Length -lt $logOffset) { $logOffset = 0 }
+                [void]$stream.Seek($logOffset, 'Begin')
+                $reader = New-Object IO.StreamReader($stream)
+                $newLog = $reader.ReadToEnd()
+                $resumeMatch = [regex]::Match($newLog, 'Resumed focus session .*? (\d+):(\d{2}) left')
+            } finally { $stream.Dispose() }
+        }
+        if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running' -and
+            (-not $expectedResume -or ($resumeMatch -and $resumeMatch.Success))) { break }
+    }
+    if ($expectedResume) {
+        if ($resumeMatch -and $resumeMatch.Success) {
+            $minutes = [Math]::Ceiling([double]$resumeMatch.Groups[1].Value + [double]$resumeMatch.Groups[2].Value / 60)
+            Write-Host "Focus session resumed ($minutes min left)" -ForegroundColor Green
+        } else {
+            Write-Host 'Focus session did NOT resume — check the tray' -ForegroundColor Red
+        }
+    }
+    if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { throw 'Agent task is not Running. Check the tray and agent.log.' }
+    Write-Host 'Updated.' -ForegroundColor Green
 } catch {
+    if ($stopped) {
+        try { Restart-PreviousAgent } catch { Write-Host $_ -ForegroundColor Red }
+    }
     Write-Host "Update failed: $_" -ForegroundColor Red
+    Read-Host 'Press Enter to close'
 }

@@ -1,5 +1,6 @@
 mod autofocus;
 mod config;
+mod connection;
 mod countdown;
 mod enforce;
 mod focus;
@@ -129,7 +130,7 @@ pub(crate) fn authed(cfg: &mut Config) -> Result<Supabase> {
     cfg.refresh_token = Some(session.refresh_token);
     cfg.save()?;
     sb.set_access(session.access_token);
-    realtime::set_access_token(sb.access_token()?);
+    realtime::set_access_token(&sb.access_token()?);
     Ok(sb)
 }
 
@@ -232,29 +233,8 @@ fn run_cmd() -> Result<()> {
     let Some(_run_lock) = Config::try_run_lock()? else {
         bail!("another TouchGrass agent is already running");
     };
-    let mut cfg = Config::load()?;
-    // Validate we can auth before entering the watch loop.
-    let sb = match authed(&mut cfg) {
-        Ok(sb) => sb,
-        Err(e) => {
-            alert_startup_failure(&e);
-            return Err(e);
-        }
-    };
-    realtime::start(&cfg.supabase_url, &cfg.anon_key, sb.access_token()?);
-    hosts::clear(); // drop any stale block left by a previous unclean exit
+    let cfg = Config::load()?;
     run_watch(cfg)
-}
-
-/// The `run` agent has no console, so show a startup failure on screen (and in
-/// the Action Center) instead of exiting silently.
-fn alert_startup_failure(e: &anyhow::Error) {
-    let msg = format!("{e:#}");
-    notify::toast("TouchGrass agent couldn't start", &msg);
-    let _ = overlay::run_blocking(move || {
-        overlay::banner("TouchGrass agent couldn't start", &msg, overlay::Tone::Bad);
-        Ok(())
-    });
 }
 
 /// On Windows, run under a tray icon (Status / Stop); elsewhere just watch.

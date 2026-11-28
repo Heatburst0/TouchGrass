@@ -9,7 +9,7 @@ pub struct Supabase {
     http: reqwest::blocking::Client,
     url: String,
     anon_key: String,
-    access_token: Option<String>,
+    access_token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -18,7 +18,7 @@ pub struct Session {
     pub refresh_token: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteFocusSession {
     pub id: String,
     pub device_id: String,
@@ -73,12 +73,12 @@ impl Supabase {
             http: reqwest::blocking::Client::new(),
             url: url.trim_end_matches('/').to_string(),
             anon_key: anon_key.to_string(),
-            access_token: None,
+            access_token: Default::default(),
         }
     }
 
     pub fn set_access(&mut self, token: String) {
-        self.access_token = Some(token);
+        *self.access_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
     }
 
     // ---- auth (email OTP: no browser redirect) ----
@@ -124,6 +124,7 @@ impl Supabase {
             ))
             .header("apikey", &self.anon_key)
             .json(&json!({ "refresh_token": refresh_token }))
+            .timeout(std::time::Duration::from_secs(5))
             .send()?;
         json_ok(resp, "refresh session")
     }
@@ -131,11 +132,46 @@ impl Supabase {
     // ---- PostgREST ----
 
     /// The current JWT, also used to authenticate the Realtime channel.
-    pub fn access_token(&self) -> Result<&str> {
-        self.access_token.as_deref().context("not authenticated")
+    pub fn access_token(&self) -> Result<String> {
+        self.access_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .context("not authenticated")
     }
 
-    fn access(&self) -> Result<&str> {
+    /// Read the authenticated JWT subject without a network dependency on enforcement.
+    pub(crate) fn current_user_id(&self) -> Result<String> {
+        let token = self.access_token()?;
+        let payload = token.split('.').nth(1).context("missing JWT payload")?;
+        let mut bytes = Vec::new();
+        let (mut buffer, mut bits) = (0u32, 0u32);
+        for ch in payload.bytes().take_while(|ch| *ch != b'=') {
+            let value = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'-' | b'+' => 62,
+                b'_' | b'/' => 63,
+                _ => return Err(anyhow!("invalid JWT payload")),
+            };
+            buffer = (buffer << 6) | u32::from(value);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        let user: Value = serde_json::from_slice(&bytes)?;
+        Ok(user
+            .get("sub")
+            .and_then(Value::as_str)
+            .context("missing account id")?
+            .into())
+    }
+
+    fn access(&self) -> Result<String> {
         self.access_token()
     }
 
@@ -211,7 +247,8 @@ impl Supabase {
     }
 
     pub fn insert_focus_session(&self, s: &RemoteFocusSession) -> Result<()> {
-        self.insert("focus_sessions", s)
+        // Migration 20260913120000_init.sql declares focus_sessions.id PRIMARY KEY.
+        self.insert("focus_sessions?on_conflict=id", s)
     }
 
     pub fn insert_device_event(&self, e: &RemoteDeviceEvent) -> Result<()> {
