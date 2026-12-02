@@ -349,14 +349,20 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
             // with an idle cutoff — not only seconds with keystrokes.
             let active = tracker.engaged();
             let window = tracker.active_window_info();
-            let project = project::parse_project(&window.app, &window.title);
-            if active {
-                usage::record(&window.app, project.as_deref(), SAMPLE_SECS as i64);
+            // Our own card or tray menu in front (hovering/clicking it, opening the
+            // tray) is transparent: no usage, no streak gap, no countdown(None).
+            if window.is_own_process() {
+                None
+            } else {
+                let project = project::parse_project(&window.app, &window.title);
+                if active {
+                    usage::record(&window.app, project.as_deref(), SAMPLE_SECS as i64);
+                }
+                if !window.app.is_empty() && !seen_apps.contains(&window.app) {
+                    pending_apps.insert(window.app.clone(), window.display_name());
+                }
+                Some((active, window, project, foreground))
             }
-            if !window.app.is_empty() && !seen_apps.contains(&window.app) {
-                pending_apps.insert(window.app.clone(), window.display_name());
-            }
-            Some((active, window, project, foreground))
         } else {
             None
         };

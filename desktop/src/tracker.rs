@@ -81,6 +81,12 @@ impl Tracker {
 }
 
 impl WindowInfo {
+    /// The agent's own windows (countdown card, tray menu) are never the app being
+    /// worked in; samples of them must not count as a switch away from it.
+    pub fn is_own_process(&self) -> bool {
+        self.pid != 0 && self.pid == u64::from(std::process::id())
+    }
+
     pub fn display_name(&self) -> String {
         if !self.original_app.trim().is_empty() {
             return self.original_app.clone();

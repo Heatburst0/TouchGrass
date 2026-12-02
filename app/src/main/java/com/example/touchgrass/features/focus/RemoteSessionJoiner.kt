@@ -2,23 +2,22 @@ package com.example.touchgrass.features.focus
 
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.remote.AuthRepository
+import com.example.touchgrass.core.remote.LiveSyncSignals
+import com.example.touchgrass.core.remote.watchTable
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
 import com.example.touchgrass.core.sync.DeviceIdentity
 import com.example.touchgrass.di.ApplicationScope
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.status.SessionStatus
 import io.github.jan.supabase.postgrest.from
-import io.github.jan.supabase.postgrest.query.filter.FilterOperator
-import io.github.jan.supabase.realtime.realtime
-import io.github.jan.supabase.realtime.PostgresAction
-import io.github.jan.supabase.realtime.channel
-import io.github.jan.supabase.realtime.postgresChangeFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -114,18 +113,32 @@ class RemoteSessionJoiner @Inject constructor(
     private val deviceIdentity: DeviceIdentity,
     private val settings: SettingsRepository,
     private val manager: FocusSessionManager,
+    private val signals: LiveSyncSignals,
     @ApplicationScope private val scope: CoroutineScope
 ) {
     private val lock = Mutex()
     @Volatile private var joinedStartMs: Long? = null
+
+    private val realtimeHealthy = MutableStateFlow(false)
+    private val _liveChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Fires on every active_sessions realtime change (and after each re-join). This is the
+     * app's only realtime channel on that table; other features listen here instead of
+     * opening their own.
+     */
+    val liveChanged: SharedFlow<Unit> = _liveChanged.asSharedFlow()
 
     init {
         if (auth.isConfigured) {
             scope.launch {
                 auth.sessionStatus.collectLatest { status ->
                     if (status is SessionStatus.Authenticated) coroutineScope {
-                        launch { while (true) { check(); delay(20_000) } }
-                        startRealtime()
+                        launch { signals.pollFallback(realtimeHealthy) { check() } }
+                        supabase.watchTable("live-session-join", "active_sessions", auth::currentUserId, realtimeHealthy) {
+                            check()
+                            _liveChanged.tryEmit(Unit)
+                        }
                     }
                 }
             }
@@ -200,27 +213,6 @@ class RemoteSessionJoiner @Inject constructor(
             startAt = startMs, // same start as the laptop: same end, and the records pair up
             fromLaptopLabel = live.label ?: "Focus"
         )
-    }
-
-    private suspend fun startRealtime() {
-        while (true) {
-            val channel = supabase.channel("live-session-join")
-            try {
-                val changes = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
-                    table = "active_sessions"
-                    auth.currentUserId()?.let { filter("user_id", FilterOperator.EQ, it) }
-                }
-                channel.subscribe()
-                check()
-                changes.collect { check() }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                Timber.tag("Focus").w(e, "live session realtime failed")
-            } finally {
-                withContext(NonCancellable) { runCatching { supabase.realtime.removeChannel(channel) } }
-            }
-            delay(5_000)
-        }
     }
 
     private companion object {

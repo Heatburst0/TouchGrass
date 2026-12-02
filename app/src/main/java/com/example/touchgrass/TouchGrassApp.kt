@@ -11,6 +11,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
+import com.example.touchgrass.features.focus.LaptopCountdownNotifier
 import com.example.touchgrass.features.focus.RemoteSessionJoiner
 import com.example.touchgrass.work.GoalMaintenanceWorker
 import dagger.hilt.android.HiltAndroidApp
@@ -27,6 +28,11 @@ class TouchGrassApp : Application(), Configuration.Provider {
     // Injected only to start it with the app: follows focus sessions started on the laptop.
     @Inject
     lateinit var remoteSessionJoiner: RemoteSessionJoiner
+
+    // Started with the app too: mirrors laptop auto-focus countdowns (state + notification)
+    // while the app is in the background.
+    @Inject
+    lateinit var laptopCountdownNotifier: LaptopCountdownNotifier
 
     // WorkManager picks this up automatically (on-demand init) because the
     // Application implements Configuration.Provider.

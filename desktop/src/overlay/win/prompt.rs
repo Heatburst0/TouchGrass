@@ -1,28 +1,46 @@
 use super::*;
-use crate::overlay::CountdownAction;
+use crate::overlay::{CountdownAction, CountdownInfo};
 use std::cell::RefCell;
 use winapi::shared::windef::POINT;
+use winapi::um::processthreadsapi::GetCurrentProcessId;
 use winapi::um::shellapi::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use winapi::um::winuser::{
-    GetCursorPos, GetForegroundWindow, GetMonitorInfoW, GetWindowRect, IsWindowVisible,
-    MonitorFromWindow, ReleaseCapture, ScreenToClient, SetCapture, SetCursor, TrackMouseEvent,
-    IDC_HAND, MA_NOACTIVATE, MONITORINFO, MONITOR_DEFAULTTONEAREST, TME_LEAVE, TRACKMOUSEEVENT,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSELEAVE, WM_MOUSEMOVE, WM_SETCURSOR,
+    GetAncestor, GetCapture, GetCursorPos, GetForegroundWindow, GetMonitorInfoW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, MonitorFromWindow, ReleaseCapture, ScreenToClient,
+    SetCapture, SetCursor, TrackMouseEvent, GA_ROOTOWNER, IDC_HAND, MA_NOACTIVATE, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, TME_LEAVE, TRACKMOUSEEVENT, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 
 pub(super) const WIDTH: i32 = 380;
 pub(super) const HEIGHT: i32 = 128;
+/// How long the foreground may point elsewhere (a transient popup, focus
+/// handoff, a busy blip) before the card hides.
+const MISMATCH_GRACE: Duration = Duration::from_millis(1000);
 
+/// Window-thread UI state of the card.
 #[derive(Default)]
-struct Mouse {
+struct Ui {
     hover: Option<CountdownAction>,
-    pressed: Option<(crate::overlay::CountdownInfo, CountdownAction)>,
+    pressed: Option<(CountdownInfo, CountdownAction)>,
+    /// When the foreground/busy check first failed while the card was up.
+    mismatch_since: Option<Instant>,
+    /// What the card currently shows; repaint only when this changes.
+    painted: Option<View>,
 }
-thread_local! { static MOUSE: RefCell<Mouse> = RefCell::new(Mouse::default()); }
+thread_local! { static UI: RefCell<Ui> = RefCell::new(Ui::default()); }
+
+/// Everything the card renders, so a tick can tell whether a repaint is needed.
+#[derive(Clone, PartialEq)]
+struct View {
+    clock: String,
+    options: String,
+    app_name: String,
+    hover: Option<CountdownAction>,
+}
 
 /// Shared geometry for rendering and hit testing, in logical pixels.
 fn buttons(scale: i32) -> [(RECT, CountdownAction); 3] {
@@ -74,7 +92,7 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
             Some(1)
         }
         WM_MOUSEMOVE => {
-            MOUSE.with(|m| m.borrow_mut().hover = hit());
+            set_hover(hwnd, hit());
             let mut tracking = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -82,27 +100,25 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
                 dwHoverTime: 0,
             };
             TrackMouseEvent(&mut tracking);
-            InvalidateRect(hwnd, null(), 0);
             Some(0)
         }
         WM_MOUSELEAVE => {
-            MOUSE.with(|m| m.borrow_mut().hover = None);
-            InvalidateRect(hwnd, null(), 0);
+            set_hover(hwnd, None);
             Some(0)
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
-            MOUSE.with(|m| m.borrow_mut().pressed = None);
+            UI.with(|m| m.borrow_mut().pressed = None);
             Some(0)
         }
         WM_LBUTTONDOWN => {
             let pressed =
                 hit().and_then(|a| state().countdown.as_ref().map(|c| (c.info.clone(), a)));
-            MOUSE.with(|m| m.borrow_mut().pressed = pressed);
+            UI.with(|m| m.borrow_mut().pressed = pressed);
             SetCapture(hwnd);
             Some(0)
         }
         WM_LBUTTONUP => {
-            let pressed = MOUSE.with(|m| m.borrow_mut().pressed.take());
+            let pressed = UI.with(|m| m.borrow_mut().pressed.take());
             ReleaseCapture();
             if let Some((info, action)) = pressed.filter(|(_, a)| Some(*a) == hit()) {
                 let mut s = state();
@@ -150,36 +166,90 @@ pub(super) unsafe fn message(msg: UINT, lparam: LPARAM) -> Option<LRESULT> {
         _ => None,
     }
 }
+/// Repaint on hover changes only; mouse moves within a button change nothing.
+unsafe fn set_hover(hwnd: HWND, hover: Option<CountdownAction>) {
+    let changed = UI.with(|m| std::mem::replace(&mut m.borrow_mut().hover, hover) != hover);
+    if changed {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
 unsafe fn busy() -> bool {
     let mut status = 0;
     SHQueryUserNotificationState(&mut status) >= 0
         && matches!(
             status,
-            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME
+            QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME | QUNS_RUNNING_D3D_FULL_SCREEN
         )
 }
-pub(super) unsafe fn tick() {
-    let hwnd = handle(&PROMPT);
+/// The sampled app window is still in front: same top-level root owner (its own
+/// popups and dialogs included), or one of our windows (card, tray menu).
+fn foreground_matches(root: isize, own_process: bool, sampled: isize) -> bool {
+    own_process || (root != 0 && root == sampled)
+}
+/// Hysteresis for the soft show conditions (foreground + not busy). A card that
+/// is up stays up while hovered, and otherwise only hides once the mismatch has
+/// lasted [MISMATCH_GRACE]. A hidden card only appears on a real match.
+fn soft_gate(
+    ok: bool,
+    visible: bool,
+    hovered: bool,
+    since: Option<Instant>,
+    now: Instant,
+) -> (bool, Option<Instant>) {
+    if ok || (visible && hovered) {
+        return (true, None);
+    }
+    if !visible {
+        return (false, None);
+    }
+    let since = since.unwrap_or(now);
+    (
+        now.saturating_duration_since(since) < MISMATCH_GRACE,
+        Some(since),
+    )
+}
+unsafe fn foreground_ok(sampled: isize) -> bool {
     let foreground = GetForegroundWindow();
+    let mut pid = 0;
+    let own = !foreground.is_null()
+        && GetWindowThreadProcessId(foreground, &mut pid) != 0
+        && pid == GetCurrentProcessId();
+    let root = GetAncestor(foreground, GA_ROOTOWNER) as isize;
+    foreground_matches(root, own, sampled) && !busy()
+}
+unsafe fn cursor_over(hwnd: HWND) -> bool {
+    let mut point: POINT = std::mem::zeroed();
+    let mut r: RECT = std::mem::zeroed();
+    GetCursorPos(&mut point) != 0
+        && GetWindowRect(hwnd, &mut r) != 0
+        && point.x >= r.left
+        && point.x < r.right
+        && point.y >= r.top
+        && point.y < r.bottom
+}
+unsafe fn hide(hwnd: HWND) {
+    if IsWindowVisible(hwnd) != 0 {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    UI.with(|m| *m.borrow_mut() = Ui::default());
+    if GetCapture() == hwnd {
+        ReleaseCapture();
+    }
+}
+/// One-time banner when the countdown nears its end without the card ever shown.
+fn warn_if_unseen() {
     let warning = {
         let mut s = state();
-        let warn = s.countdown.as_ref().is_some_and(|c| {
+        let remain = s.countdown.as_ref().map(|c| {
             c.ends_at
                 .saturating_duration_since(Instant::now())
                 .as_secs()
-                <= 30
-        }) && !s.prompt_seen
-            && !s.suppressed_warned;
+        });
+        let warn = remain.is_some_and(|r| r <= 30) && !s.prompt_seen && !s.suppressed_warned;
         if warn {
             s.suppressed_warned = true;
         }
-        warn.then(|| {
-            s.countdown.as_ref().map_or(0, |c| {
-                c.ends_at
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-            })
-        })
+        remain.filter(|_| warn)
     };
     if let Some(remain) = warning {
         crate::overlay::banner(
@@ -192,25 +262,56 @@ pub(super) unsafe fn tick() {
             Tone::Warn,
         );
     }
-    let show = {
+}
+pub(super) unsafe fn tick() {
+    let hwnd = handle(&PROMPT);
+    warn_if_unseen();
+    // Hard conditions hide at once; only the foreground/busy check is debounced.
+    let sampled = {
         let s = state();
-        s.hud.is_none()
-            && s.countdown.as_ref().is_some_and(|c| {
-                s.hidden_target.as_ref() != Some(&c.info.target_id)
-                    && (foreground == hwnd || foreground as isize == c.info.foreground)
-                    && s.countdown_actions.is_empty()
-            })
-    } && !busy();
-    if !show {
-        if IsWindowVisible(hwnd) != 0 {
-            ShowWindow(hwnd, SW_HIDE);
-            MOUSE.with(|m| *m.borrow_mut() = Mouse::default());
-            ReleaseCapture();
+        if s.hud.is_some() || !s.countdown_actions.is_empty() {
+            None
+        } else {
+            s.countdown
+                .as_ref()
+                .filter(|c| s.hidden_target.as_ref() != Some(&c.info.target_id))
+                .map(|c| c.info.foreground)
         }
-        return;
+    };
+    let Some(sampled) = sampled else {
+        return hide(hwnd);
+    };
+    let visible = IsWindowVisible(hwnd) != 0;
+    let hovered = visible && (cursor_over(hwnd) || UI.with(|m| m.borrow().pressed.is_some()));
+    let since = UI.with(|m| m.borrow().mismatch_since);
+    let (show, since) = soft_gate(
+        foreground_ok(sampled),
+        visible,
+        hovered,
+        since,
+        Instant::now(),
+    );
+    if !show {
+        return hide(hwnd);
     }
+    UI.with(|m| m.borrow_mut().mismatch_since = since);
     state().prompt_seen = true;
-    let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+    place(hwnd, sampled as HWND);
+    let view = current_view();
+    let changed = UI.with(|m| {
+        let mut m = m.borrow_mut();
+        let changed = m.painted != view;
+        m.painted = view;
+        changed
+    });
+    if changed {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+/// Bottom-right of the sampled app's monitor (not the current foreground's, which
+/// may be our own tray window); moves/raises only when something changed.
+unsafe fn place(hwnd: HWND, app: HWND) {
+    let monitor = MonitorFromWindow(app, MONITOR_DEFAULTTONEAREST);
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
@@ -238,10 +339,44 @@ pub(super) unsafe fn tick() {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    InvalidateRect(hwnd, null(), 0);
+}
+/// Whole seconds left, rounded up so the card never reads 0:00 early.
+fn remaining_secs(ends_at: Instant, now: Instant) -> u64 {
+    let left = ends_at.saturating_duration_since(now);
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+fn current_view() -> Option<View> {
+    let c = state().countdown.clone()?;
+    let remain = remaining_secs(c.ends_at, Instant::now());
+    let clock = if remain == 0 {
+        "Starting…".to_string()
+    } else {
+        format!("Focus starts in {}:{:02}", remain / 60, remain % 60)
+    };
+    let options = format!(
+        "{} min on {}{}{}",
+        c.info.focus_min,
+        c.info.label,
+        if c.info.block_sites {
+            " · blocks sites"
+        } else {
+            ""
+        },
+        if c.info.block_phone {
+            " · locks phone too"
+        } else {
+            ""
+        }
+    );
+    Some(View {
+        clock,
+        options,
+        app_name: c.info.app_name,
+        hover: UI.with(|m| m.borrow().hover),
+    })
 }
 pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
-    let Some(c) = state().countdown.clone() else {
+    let Some(view) = current_view() else {
         return;
     };
     fill(
@@ -261,33 +396,19 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
         bottom: px(bottom),
     };
     text(hdc, "AUTO-FOCUS", line(2, 16), 9, FW_BOLD, GREEN, DT_LEFT);
-    let duration = c.ends_at.saturating_duration_since(Instant::now());
-    let remain = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
-    let clock = if remain == 0 {
-        "Starting…".to_string()
-    } else {
-        format!("Focus starts in {}:{:02}", remain / 60, remain % 60)
-    };
-    text(hdc, &clock, line(16, 40), 18, FW_BOLD, TEXT, DT_LEFT);
-    let options = format!(
-        "{} min on {}{}{}",
-        c.info.focus_min,
-        c.info.label,
-        if c.info.block_sites {
-            " · blocks sites"
-        } else {
-            ""
-        },
-        if c.info.block_phone {
-            " · locks phone too"
-        } else {
-            ""
-        }
-    );
-    text(hdc, &options, line(40, 58), 11, FW_NORMAL, TEXT, DT_LEFT);
+    text(hdc, &view.clock, line(16, 40), 18, FW_BOLD, TEXT, DT_LEFT);
     text(
         hdc,
-        &format!("Counts while {} is in front", c.info.app_name),
+        &view.options,
+        line(40, 58),
+        11,
+        FW_NORMAL,
+        TEXT,
+        DT_LEFT,
+    );
+    text(
+        hdc,
+        &format!("Counts while {} is in front", view.app_name),
         line(58, 78),
         10,
         FW_NORMAL,
@@ -303,9 +424,8 @@ pub(super) unsafe fn paint(hdc: HDC, rc: &RECT) {
         MUTED,
         DT_LEFT,
     );
-    let hover = MOUSE.with(|m| m.borrow().hover);
     for (r, action) in buttons(px(100)) {
-        let highlighted = hover == Some(action);
+        let highlighted = view.hover == Some(action);
         let (label, color) = match action {
             CountdownAction::Hide => ("Hide", MUTED),
             CountdownAction::StartNow => {
@@ -359,5 +479,35 @@ mod tests {
                 assert!(hit_test(p(x), p(y), scale).is_none());
             }
         }
+    }
+    #[test]
+    fn foreground_matches_root_owner_or_own_window_but_never_null() {
+        assert!(foreground_matches(42, false, 42));
+        assert!(!foreground_matches(7, false, 42));
+        assert!(foreground_matches(7, true, 42), "our card/tray in front");
+        assert!(
+            !foreground_matches(0, false, 0),
+            "no foreground is no match"
+        );
+    }
+    #[test]
+    fn card_survives_hover_and_brief_mismatch_but_hides_after_grace() {
+        let t0 = Instant::now();
+        let ms = |v| t0 + Duration::from_millis(v);
+        // A hidden card only appears on a real match.
+        assert_eq!(soft_gate(false, false, true, None, t0), (false, None));
+        assert_eq!(soft_gate(true, false, false, None, t0), (true, None));
+        // Hovering keeps it up indefinitely.
+        assert_eq!(
+            soft_gate(false, true, true, Some(t0), ms(5000)),
+            (true, None)
+        );
+        // A transient mismatch is absorbed; a persistent one hides it.
+        let (show, since) = soft_gate(false, true, false, None, t0);
+        assert!(show && since == Some(t0));
+        assert!(soft_gate(false, true, false, since, ms(750)).0);
+        assert!(!soft_gate(false, true, false, since, ms(1000)).0);
+        // A match in between restarts the grace period.
+        assert_eq!(soft_gate(true, true, false, since, ms(900)), (true, None));
     }
 }

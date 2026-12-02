@@ -171,11 +171,15 @@ pub fn skip_text(_label: &str) -> String {
     "Skip pauses auto-focus until you take a 15-min break".into()
 }
 
-/// Capture the foreground identity alongside an activity sample.
+/// Capture the foreground identity alongside an activity sample: the top-level
+/// root owner, so the app's own popups, dialogs and tool windows (which become
+/// the foreground HWND for a moment) still count as the same app window.
 pub fn foreground_window() -> isize {
     #[cfg(windows)]
     {
-        unsafe { winapi::um::winuser::GetForegroundWindow() as isize }
+        use winapi::um::winuser::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
+        // SAFETY: both calls accept any (even null or stale) window handle.
+        unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) as isize }
     }
     #[cfg(not(windows))]
     {

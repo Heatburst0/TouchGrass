@@ -62,8 +62,6 @@ class FocusViewModel @Inject constructor(
     val skippingCountdowns = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
     val countdownError = MutableStateFlow<String?>(null)
 
-    suspend fun observeAutoFocus() = autoFocus.observe()
-
     fun skipCountdown(row: LaptopCountdown) {
         val key = row.deviceId to row.shownAt
         if (key in skippingCountdowns.value) return
@@ -171,6 +169,7 @@ class FocusViewModel @Inject constructor(
 
     /** Screen-owned refresh: cancellation stops requests when Focus is no longer visible. */
     suspend fun refreshFocusData() {
+        autoFocus.requestRefresh() // observed app-wide; just catch up on anything missed
         coroutineScope {
             launch { laptopStatus.value = laptopStatusRepo.status() }
             launch { workTargets.refresh() }

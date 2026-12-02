@@ -140,12 +140,6 @@ fun FocusScreen(
         }
     }
 
-    LaunchedEffect(lifecycleOwner, viewModel) {
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            viewModel.observeAutoFocus()
-        }
-    }
-
     // When the session naturally completes while the screen is open, record it.
     LaunchedEffect(phase is FocusPhase.Done) {
         if (phase is FocusPhase.Done) viewModel.settleIfComplete()

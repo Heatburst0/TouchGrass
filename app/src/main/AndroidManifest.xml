@@ -19,6 +19,8 @@
         tools:ignore="ProtectedPermissions" />
     <!-- AI comprehension quiz (Gemini API) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Re-fetch cross-device focus state as soon as the network comes back. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Focus session end alarm (finalizes a session even when the app is closed) -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
@@ -105,6 +107,11 @@
              even if the app was closed. Not exported — only our alarm triggers it. -->
         <receiver
             android:name=".features.focus.FocusEndReceiver"
+            android:exported="false" />
+
+        <!-- "Skip" on the laptop auto-focus countdown notification -->
+        <receiver
+            android:name=".features.focus.CountdownSkipReceiver"
             android:exported="false" />
 
         <!-- Fires when a scheduled (recurring) focus session is due -->

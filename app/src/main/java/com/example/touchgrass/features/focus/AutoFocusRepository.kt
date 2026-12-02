@@ -1,19 +1,18 @@
 package com.example.touchgrass.features.focus
 
 import com.example.touchgrass.core.remote.AuthRepository
+import com.example.touchgrass.core.remote.LiveSyncSignals
+import com.example.touchgrass.core.remote.watchTable
+import com.example.touchgrass.di.ApplicationScope
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.status.SessionStatus
 import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.query.Order
-import io.github.jan.supabase.postgrest.query.filter.FilterOperator
-import io.github.jan.supabase.realtime.realtime
-import io.github.jan.supabase.realtime.PostgresAction
-import io.github.jan.supabase.realtime.channel
-import io.github.jan.supabase.realtime.postgresChangeFlow
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +21,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -68,7 +66,10 @@ private data class AutoLiveSession(
 @Singleton
 class AutoFocusRepository @Inject constructor(
     private val supabase: SupabaseClient,
-    private val auth: AuthRepository
+    private val auth: AuthRepository,
+    private val signals: LiveSyncSignals,
+    private val liveSessions: RemoteSessionJoiner,
+    @ApplicationScope private val scope: CoroutineScope
 ) {
     private val lock = Mutex()
     private var skipOwner: String? = null
@@ -82,9 +83,24 @@ class AutoFocusRepository @Inject constructor(
     private val _week = MutableStateFlow(AutoFocusWeek())
     val week = _week.asStateFlow()
 
-    /** Screen-owned subscription, refreshed on resume and periodically after missed changes. */
-    suspend fun observe() {
-        if (!auth.isConfigured) return
+    private val realtimeHealthy = MutableStateFlow(false)
+    private val refreshRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    init {
+        if (auth.isConfigured) scope.launch { observe() }
+    }
+
+    /** Re-fetch now (e.g. the Focus screen resumed); includes this week's totals. */
+    fun requestRefresh() {
+        refreshRequests.tryEmit(Unit)
+    }
+
+    /**
+     * App-scoped, so a laptop countdown reaches the phone (and its notification) while the
+     * app is in the background: realtime on autofocus_countdowns, active_sessions changes
+     * via [RemoteSessionJoiner.liveChanged], plus wake-up/fallback polling.
+     */
+    private suspend fun observe() {
         auth.sessionStatus.collectLatest { status ->
             lock.withLock {
                 val owner = auth.currentUserId()
@@ -94,44 +110,17 @@ class AutoFocusRepository @Inject constructor(
             _week.value = AutoFocusWeek()
             _laptopSession.value = null
             if (status is SessionStatus.Authenticated) coroutineScope {
-                launch {
-                    while (true) {
-                        refresh()
-                        delay(20_000)
-                    }
-                }
-                launch {
-                    while (true) {
-                        val channel = supabase.channel("autofocus-status")
-                        try {
-                            val changes = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
-                                table = "autofocus_countdowns"
-                                auth.currentUserId()?.let { filter("user_id", FilterOperator.EQ, it) }
-                            }
-                            val sessions = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
-                                table = "active_sessions"
-                                auth.currentUserId()?.let { filter("user_id", FilterOperator.EQ, it) }
-                            }
-                            coroutineScope {
-                                launch { sessions.collect { refresh() } }
-                                channel.subscribe()
-                                refresh()
-                                changes.collect { refresh() }
-                            }
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            Timber.tag("AutoFocus").w(e, "countdown realtime failed")
-                        } finally {
-                            withContext(NonCancellable) { runCatching { supabase.realtime.removeChannel(channel) } }
-                        }
-                        delay(5_000)
-                    }
+                launch { signals.pollFallback(realtimeHealthy) { refresh() } }
+                launch { liveSessions.liveChanged.conflate().collect { refresh() } }
+                launch { refreshRequests.conflate().collect { refresh(includeWeek = true) } }
+                supabase.watchTable("autofocus-status", "autofocus_countdowns", auth::currentUserId, realtimeHealthy) {
+                    refresh()
                 }
             }
         }
     }
 
-    private suspend fun refresh() = lock.withLock {
+    private suspend fun refresh(includeWeek: Boolean = false) = lock.withLock {
         try {
             val live = supabase.from("active_sessions").select().decodeList<AutoLiveSession>().firstOrNull()
             val start = live?.started_at?.let(::parseInstant)?.toEpochMilli()
@@ -184,11 +173,18 @@ class AutoFocusRepository @Inject constructor(
                 else "Skipped on your laptop")
             }
             pendingSkips.removeAll(removed)
+            // A countdown that ended became a kept/skipped event: this week's totals moved.
+            val ended = _countdowns.value.any { (it.deviceId to it.shownAt) !in keys }
             _countdowns.value = rows
+            if (ended) loadWeek()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.tag("AutoFocus").w(e, "countdown refresh failed")
         }
+        if (includeWeek) loadWeek()
+    }
+
+    private suspend fun loadWeek() {
         try {
             val now = Instant.now()
             val zone = ZoneId.systemDefault()

@@ -10,10 +10,10 @@ use winapi::shared::windef::{HDC, HWND, RECT};
 use winapi::um::libloaderapi::GetModuleHandleW;
 use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::wingdi::{
-    CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, GetDeviceCaps, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, LOGPIXELSY, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, GetDeviceCaps, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, LOGPIXELSY, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use winapi::um::winuser::{
     BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawTextW,
@@ -23,8 +23,8 @@ use winapi::um::winuser::{
     ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HWND_TOPMOST, IDC_ARROW,
     LWA_ALPHA, MSG, PAINTSTRUCT, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-    WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 // Logical (96-dpi) sizes; scaled to the real DPI at runtime.
@@ -259,6 +259,8 @@ unsafe extern "system" fn wnd_proc(
             paint(hwnd);
             0
         }
+        // `paint` covers every pixel off-screen; a separate erase would only flash.
+        WM_ERASEBKGND => 1,
         WM_APP_QUIT => {
             PostQuitMessage(0);
             0
@@ -355,16 +357,40 @@ unsafe fn paint(hwnd: HWND) {
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
-    fill(hdc, &rc, BG);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    if hwnd == handle(&HUD) {
-        paint_hud(hdc, &rc);
-    } else if hwnd == handle(&PROMPT) {
-        prompt::paint(hdc, &rc);
+    // Compose the whole frame off-screen and copy it in one blit, so the
+    // compositor never shows a half-drawn card (background without text).
+    let mem = CreateCompatibleDC(hdc);
+    let bitmap = if mem.is_null() {
+        null_mut()
     } else {
-        paint_banner(hdc, &rc);
+        CreateCompatibleBitmap(hdc, rc.right, rc.bottom)
+    };
+    if bitmap.is_null() {
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+        draw(hwnd, hdc, &rc); // out of GDI memory: draw directly rather than not at all
+    } else {
+        let old = SelectObject(mem, bitmap as _);
+        draw(hwnd, mem, &rc);
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bitmap as _);
+        DeleteDC(mem);
     }
     EndPaint(hwnd, &ps);
+}
+
+unsafe fn draw(hwnd: HWND, hdc: HDC, rc: &RECT) {
+    fill(hdc, rc, BG);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    if hwnd == handle(&HUD) {
+        paint_hud(hdc, rc);
+    } else if hwnd == handle(&PROMPT) {
+        prompt::paint(hdc, rc);
+    } else {
+        paint_banner(hdc, rc);
+    }
 }
 
 unsafe fn paint_hud(hdc: HDC, rc: &RECT) {

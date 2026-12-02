@@ -31,7 +31,9 @@ enum class NotifChannel(
     GOALS("goals", "Goals & streaks", NotificationManager.IMPORTANCE_DEFAULT,
         "Commits logged, streaks, and goals you've met"),
     REMINDERS("reminders", "Reminders", NotificationManager.IMPORTANCE_HIGH,
-        "Nudges to keep tracking running")
+        "Nudges to keep tracking running"),
+    AUTOFOCUS("autofocus", "Laptop auto-focus", NotificationManager.IMPORTANCE_LOW,
+        "Countdown before auto-focus starts on your laptop, with a Skip button")
 }
 
 /**
@@ -126,6 +128,8 @@ class Notifier @Inject constructor(
         const val FOCUS_REMINDER = 1004
         const val SHORTS_LEFT = 1005
         const val YOUTUBE_BAN = 1006
+        const val LAPTOP_COUNTDOWN = 1007
+        const val LAPTOP_COUNTDOWN_RESULT = 1008
         fun commit(goalId: Long): Int = (2000L + goalId).toInt()
     }
 }
