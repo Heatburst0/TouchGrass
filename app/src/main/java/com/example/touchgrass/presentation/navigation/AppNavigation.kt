@@ -59,6 +59,9 @@ object Routes {
     fun quiz(bookId: Long) = "quiz/$bookId"
 }
 
+/** A deep-link request; a new instance navigates again even for the same route. */
+class RouteRequest(val route: String)
+
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
 
 private val BOTTOM_TABS = listOf(
@@ -69,12 +72,21 @@ private val BOTTOM_TABS = listOf(
 )
 
 @Composable
-fun TouchGrassAppRoot(startRoute: String? = null) {
+fun TouchGrassAppRoot(routeRequest: RouteRequest? = null) {
     val navController = rememberNavController()
 
-    // Deep links from the blocker screen / nudge notifications
-    LaunchedEffect(startRoute) {
-        if (startRoute != null) navController.navigate(startRoute)
+    // Deep links from the blocker screen / notifications. Tabs switch like a tab tap.
+    LaunchedEffect(routeRequest) {
+        val route = routeRequest?.route ?: return@LaunchedEffect
+        if (BOTTOM_TABS.any { it.route == route }) {
+            navController.navigate(route) {
+                popUpTo(Routes.GUARD) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        } else {
+            navController.navigate(route)
+        }
     }
 
     val backStackEntry by navController.currentBackStackEntryAsState()

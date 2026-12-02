@@ -44,7 +44,8 @@ private data class RemoteCountdown(
     val skip_requested_at: String? = null,
     val remaining_secs: Int? = null,
     val server_written_at: String? = null,
-    val alive_at: String? = null
+    val alive_at: String? = null,
+    val block_phone: Boolean = false
 )
 
 @Serializable
@@ -54,6 +55,13 @@ private data class CountdownDevice(val id: String, val name: String? = null)
 private data class RemoteAutoEvent(val id: Long, val kind: String, val at: String)
 
 data class LaptopSessionStatus(val label: String, val endMs: Long)
+
+/** A skip the server settled: [keys] are the countdowns it covered (deviceId to shownAt). */
+data class SkipOutcome(val keys: Set<Pair<String, String>>, val tooLate: Boolean) {
+    val message: String
+        get() = if (tooLate) "Too late — focus already started on your laptop. End it from the laptop tray."
+        else "Skipped on your laptop"
+}
 
 @Serializable
 private data class AutoLiveSession(
@@ -74,7 +82,7 @@ class AutoFocusRepository @Inject constructor(
     private val lock = Mutex()
     private var skipOwner: String? = null
     private val pendingSkips = mutableSetOf<Pair<String, String>>()
-    private val _skipConfirmed = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    private val _skipConfirmed = MutableSharedFlow<SkipOutcome>(extraBufferCapacity = 4)
     val skipConfirmed = _skipConfirmed.asSharedFlow()
     private val _countdowns = MutableStateFlow<List<LaptopCountdown>>(emptyList())
     val countdowns = _countdowns.asStateFlow()
@@ -155,7 +163,8 @@ class AutoFocusRepository @Inject constructor(
                     row.device_id, row.updated_at, end, row.label.orEmpty(), row.focus_min ?: 0,
                     skipRequested = row.skip_requested_at != null,
                     aliveAtMs = row.alive_at?.let(::parseInstant)?.toEpochMilli()?.minus(offset) ?: 0L,
-                    deviceName = devices[row.device_id]?.takeIf { it.isNotBlank() }
+                    deviceName = devices[row.device_id]?.takeIf { it.isNotBlank() },
+                    blockPhone = row.block_phone
                 )
             }
             val keys = rows.map { it.deviceId to it.shownAt }.toSet()
@@ -168,9 +177,7 @@ class AutoFocusRepository @Inject constructor(
                 val tooLate = live?.active == true && removed.any { (device, shown) ->
                     device == live.origin_device_id && parseInstant(shown)?.let { started?.isBefore(it) == false } == true
                 }
-                _skipConfirmed.tryEmit(if (tooLate)
-                    "Too late — focus already started on your laptop. End it from the laptop tray."
-                else "Skipped on your laptop")
+                _skipConfirmed.tryEmit(SkipOutcome(removed.toSet(), tooLate))
             }
             pendingSkips.removeAll(removed)
             // A countdown that ended became a kept/skipped event: this week's totals moved.

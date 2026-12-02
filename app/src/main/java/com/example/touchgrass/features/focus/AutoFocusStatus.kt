@@ -12,7 +12,8 @@ data class LaptopCountdown(
     val focusMin: Int,
     val skipRequested: Boolean = false,
     val aliveAtMs: Long = Long.MAX_VALUE,
-    val deviceName: String? = null
+    val deviceName: String? = null,
+    val blockPhone: Boolean = false
 )
 
 /** Null hides expired rows, including countdowns left behind by an offline agent. */
@@ -23,7 +24,7 @@ fun countdownText(row: LaptopCountdown, nowMs: Long): String? {
 }
 
 fun laptopQuiet(row: LaptopCountdown, nowMs: Long): Boolean =
-    row.aliveAtMs != Long.MAX_VALUE && nowMs - row.aliveAtMs > 45_000
+    row.aliveAtMs != Long.MAX_VALUE && nowMs - row.aliveAtMs > CountdownNoticeDecision.QUIET_AFTER_MS
 
 fun countdownDescription(row: LaptopCountdown, nowMs: Long): String {
     val seconds = ((row.endsAtMs - nowMs + 999) / 1000).coerceAtLeast(0)

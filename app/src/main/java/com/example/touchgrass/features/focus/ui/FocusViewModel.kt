@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.touchgrass.core.data.SettingsRepository
 import com.example.touchgrass.core.data.db.FocusStats
 import com.example.touchgrass.core.discipline.PlanField
+import com.example.touchgrass.core.notifications.NotifChannel
+import com.example.touchgrass.core.notifications.Notifier
 import com.example.touchgrass.core.remote.LaptopStatus
 import com.example.touchgrass.core.remote.LaptopStatusRepository
 import com.example.touchgrass.core.screentime.ScreenTimeNudger
@@ -16,6 +18,8 @@ import com.example.touchgrass.features.focus.FocusScheduleRepository
 import com.example.touchgrass.features.focus.FocusSessionManager
 import com.example.touchgrass.features.focus.InstalledApps
 import com.example.touchgrass.features.focus.LaptopCountdown
+import com.example.touchgrass.features.focus.LaptopCountdownNotifier
+import com.example.touchgrass.features.focus.SkipOutcome
 import com.example.touchgrass.features.focus.insights.AppCategoryLookup
 import com.example.touchgrass.features.focus.insights.RecordItem
 import com.example.touchgrass.features.focus.insights.RecordMerger
@@ -55,27 +59,51 @@ class FocusViewModel @Inject constructor(
     private val weeklyPlanRepo: WeeklyPlanRepository,
     private val workTargets: WorkTargetsRepository,
     private val autoFocus: AutoFocusRepository,
-    private val laptopStatusRepo: LaptopStatusRepository
+    private val laptopStatusRepo: LaptopStatusRepository,
+    private val countdownNotifier: LaptopCountdownNotifier,
+    private val notifier: Notifier
 ) : ViewModel() {
     val laptopCountdowns = autoFocus.countdowns
     val autoFocusWeek = autoFocus.week
     val skippingCountdowns = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
     val countdownError = MutableStateFlow<String?>(null)
+    /** The countdown [countdownError] is about; the error is dropped once that row is gone. */
+    private var countdownErrorKey: Pair<String, String>? = null
+    /** Skips started from this screen (not the notification), kept until the server settles them. */
+    private val screenSkips = mutableSetOf<Pair<String, String>>()
 
     fun skipCountdown(row: LaptopCountdown) {
         val key = row.deviceId to row.shownAt
         if (key in skippingCountdowns.value) return
         skippingCountdowns.value += key
+        screenSkips += key
+        countdownNotifier.markSkipping(row)
         viewModelScope.launch {
             try {
                 autoFocus.skip(row)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 skippingCountdowns.value -= key
+                screenSkips -= key
+                countdownNotifier.clearSkipping(row)
+                countdownErrorKey = key
                 countdownError.value = "Couldn't reach your laptop. Check your connection, or press Skip on the laptop."
             }
         }
     }
+
+    private fun onSkipSettled(outcome: SkipOutcome) {
+        if (screenSkips.none { it in outcome.keys }) return // started from the notification
+        screenSkips -= outcome.keys
+        countdownErrorKey = null
+        countdownError.value = outcome.message
+    }
+
+    /** Suppresses the countdown notification while this screen shows the card itself. */
+    fun setScreenVisible(visible: Boolean) = countdownNotifier.setFocusScreenVisible(visible)
+
+    /** Whether laptop-countdown notifications can actually appear (permission + channel on). */
+    fun countdownNotificationsOn(): Boolean = notifier.canShow(NotifChannel.AUTOFOCUS)
 
     val remoteMessage = manager.remoteMessage
     val joinedLabel = manager.joinedLabel
@@ -154,11 +182,15 @@ class FocusViewModel @Inject constructor(
     val apps = MutableStateFlow<List<AppInfo>>(emptyList())
 
     init {
-        viewModelScope.launch { autoFocus.skipConfirmed.collect { countdownError.value = it } }
+        viewModelScope.launch { autoFocus.skipConfirmed.collect(::onSkipSettled) }
         viewModelScope.launch {
             laptopCountdowns.collect { rows ->
                 val keys = rows.map { it.deviceId to it.shownAt }.toSet()
                 skippingCountdowns.value = skippingCountdowns.value.intersect(keys)
+                if (countdownErrorKey?.let { it !in keys } == true) {
+                    countdownErrorKey = null
+                    countdownError.value = null
+                }
             }
         }
         viewModelScope.launch { apps.value = installedApps.launchable() }

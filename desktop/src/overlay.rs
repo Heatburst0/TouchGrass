@@ -24,6 +24,8 @@ pub struct CountdownInfo {
     pub remaining_secs: i64,
     pub sampled_at: Instant,
     pub foreground: isize,
+    /// Process of the sampled app: any of its windows in front keeps the card up.
+    pub pid: u32,
     pub app_name: String,
     pub block_sites: bool,
     pub block_phone: bool,
@@ -336,6 +338,7 @@ mod tests {
             remaining_secs: 120,
             sampled_at,
             foreground: 1,
+            pid: 1,
             app_name: "VS Code".into(),
             block_sites: true,
             block_phone: false,

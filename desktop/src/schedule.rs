@@ -464,6 +464,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                     remaining_secs: u.remaining_secs,
                     sampled_at,
                     foreground: *foreground,
+                    pid: u32::try_from(window.pid).unwrap_or(0),
                     app_name: window.display_name(),
                     block_sites: u.target.block_sites,
                     block_phone: u.target.block_phone,

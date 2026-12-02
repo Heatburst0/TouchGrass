@@ -8,9 +8,9 @@ use winapi::um::shellapi::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use winapi::um::winuser::{
-    GetAncestor, GetCapture, GetCursorPos, GetForegroundWindow, GetMonitorInfoW, GetWindowRect,
+    GetCapture, GetCursorPos, GetForegroundWindow, GetMonitorInfoW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, MonitorFromWindow, ReleaseCapture, ScreenToClient,
-    SetCapture, SetCursor, TrackMouseEvent, GA_ROOTOWNER, IDC_HAND, MA_NOACTIVATE, MONITORINFO,
+    SetCapture, SetCursor, TrackMouseEvent, IDC_HAND, MA_NOACTIVATE, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, TME_LEAVE, TRACKMOUSEEVENT, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
@@ -181,10 +181,10 @@ unsafe fn busy() -> bool {
             QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME | QUNS_RUNNING_D3D_FULL_SCREEN
         )
 }
-/// The sampled app window is still in front: same top-level root owner (its own
-/// popups and dialogs included), or one of our windows (card, tray menu).
-fn foreground_matches(root: isize, own_process: bool, sampled: isize) -> bool {
-    own_process || (root != 0 && root == sampled)
+/// The sampled app is still in front: any window of the same process (a second
+/// editor window, its dialogs and popups), or one of our windows (card, tray menu).
+fn foreground_matches(foreground_pid: u32, own_process: bool, sampled_pid: u32) -> bool {
+    own_process || (foreground_pid != 0 && foreground_pid == sampled_pid)
 }
 /// Hysteresis for the soft show conditions (foreground + not busy). A card that
 /// is up stays up while hovered, and otherwise only hides once the mismatch has
@@ -208,14 +208,14 @@ fn soft_gate(
         Some(since),
     )
 }
-unsafe fn foreground_ok(sampled: isize) -> bool {
+unsafe fn foreground_ok(sampled_pid: u32) -> bool {
     let foreground = GetForegroundWindow();
     let mut pid = 0;
-    let own = !foreground.is_null()
-        && GetWindowThreadProcessId(foreground, &mut pid) != 0
-        && pid == GetCurrentProcessId();
-    let root = GetAncestor(foreground, GA_ROOTOWNER) as isize;
-    foreground_matches(root, own, sampled) && !busy()
+    if foreground.is_null() || GetWindowThreadProcessId(foreground, &mut pid) == 0 {
+        pid = 0;
+    }
+    let own = pid != 0 && pid == GetCurrentProcessId();
+    foreground_matches(pid, own, sampled_pid) && !busy()
 }
 unsafe fn cursor_over(hwnd: HWND) -> bool {
     let mut point: POINT = std::mem::zeroed();
@@ -275,17 +275,17 @@ pub(super) unsafe fn tick() {
             s.countdown
                 .as_ref()
                 .filter(|c| s.hidden_target.as_ref() != Some(&c.info.target_id))
-                .map(|c| c.info.foreground)
+                .map(|c| (c.info.foreground, c.info.pid))
         }
     };
-    let Some(sampled) = sampled else {
+    let Some((sampled, sampled_pid)) = sampled else {
         return hide(hwnd);
     };
     let visible = IsWindowVisible(hwnd) != 0;
     let hovered = visible && (cursor_over(hwnd) || UI.with(|m| m.borrow().pressed.is_some()));
     let since = UI.with(|m| m.borrow().mismatch_since);
     let (show, since) = soft_gate(
-        foreground_ok(sampled),
+        foreground_ok(sampled_pid),
         visible,
         hovered,
         since,
@@ -481,8 +481,8 @@ mod tests {
         }
     }
     #[test]
-    fn foreground_matches_root_owner_or_own_window_but_never_null() {
-        assert!(foreground_matches(42, false, 42));
+    fn foreground_matches_any_window_of_the_app_or_own_window_but_never_null() {
+        assert!(foreground_matches(42, false, 42), "same app, any window");
         assert!(!foreground_matches(7, false, 42));
         assert!(foreground_matches(7, true, 42), "our card/tray in front");
         assert!(

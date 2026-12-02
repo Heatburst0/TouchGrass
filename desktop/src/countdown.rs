@@ -15,6 +15,9 @@ pub struct Row {
     pub remaining_secs: i64,
     pub updated_at: DateTime<Utc>,
     pub skip_requested_at: Option<DateTime<Utc>>,
+    /// Mirrored to the phone so its notification can say it will be locked too.
+    #[serde(default)]
+    pub block_phone: bool,
 }
 
 impl Row {
@@ -63,6 +66,7 @@ impl Lifecycle {
                     updated_at: DateTime::from_timestamp_micros(now.timestamp_micros())
                         .unwrap_or(now),
                     skip_requested_at: None,
+                    block_phone: target.block_phone,
                 });
             } else if let Some(row) = &mut self.row {
                 row.remaining_secs = remaining;

@@ -105,14 +105,22 @@ fun FocusScreen(
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     var accessibilityOn by remember { mutableStateOf(isAccessibilityEnabled(context)) }
-    DisposableEffect(lifecycleOwner) {
+    var countdownNotificationsOn by remember { mutableStateOf(viewModel.countdownNotificationsOn()) }
+    DisposableEffect(lifecycleOwner, viewModel) {
         val obs = LifecycleEventObserver { _, e ->
             if (e == Lifecycle.Event.ON_RESUME) {
                 accessibilityOn = isAccessibilityEnabled(context)
+                countdownNotificationsOn = viewModel.countdownNotificationsOn()
+                viewModel.setScreenVisible(true)
+            } else if (e == Lifecycle.Event.ON_PAUSE) {
+                viewModel.setScreenVisible(false)
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(obs)
+            viewModel.setScreenVisible(false)
+        }
     }
 
     // 1-second tick so countdowns update live; stops once the session is Done.
@@ -231,6 +239,10 @@ fun FocusScreen(
                         color = TextSecondary,
                         fontSize = 13.sp
                     )
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (autoFocusTargets > 0 && !countdownNotificationsOn) {
+                    CountdownNotificationsPrompt(onChanged = { countdownNotificationsOn = viewModel.countdownNotificationsOn() })
                     Spacer(Modifier.height(10.dp))
                 }
                 AutomaticFocusTiles(

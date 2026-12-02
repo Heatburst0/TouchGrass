@@ -32,9 +32,13 @@ enum class NotifChannel(
         "Commits logged, streaks, and goals you've met"),
     REMINDERS("reminders", "Reminders", NotificationManager.IMPORTANCE_HIGH,
         "Nudges to keep tracking running"),
-    AUTOFOCUS("autofocus", "Laptop auto-focus", NotificationManager.IMPORTANCE_LOW,
+    // Importance is fixed once a channel exists, so raising it needs a new id ("autofocus" retired).
+    AUTOFOCUS("autofocus_v2", "Laptop auto-focus", NotificationManager.IMPORTANCE_DEFAULT,
         "Countdown before auto-focus starts on your laptop, with a Skip button")
 }
+
+/** Channel ids replaced by a new id; deleted at startup so settings don't list them twice. */
+private val RETIRED_CHANNEL_IDS = listOf("autofocus")
 
 /**
  * The single door for posting notifications. Owns channel creation and the
@@ -109,8 +113,17 @@ class Notifier @Inject constructor(
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
 
+    /** Permission granted, app notifications on, and [channel] not blocked. */
+    fun canShow(channel: NotifChannel): Boolean {
+        val compat = NotificationManagerCompat.from(context)
+        if (!hasPermission() || !compat.areNotificationsEnabled()) return false
+        val importance = compat.getNotificationChannel(channel.id)?.importance ?: return true
+        return importance != NotificationManager.IMPORTANCE_NONE
+    }
+
     private fun createChannels() {
         val nm = context.getSystemService(NotificationManager::class.java)
+        RETIRED_CHANNEL_IDS.forEach { nm.deleteNotificationChannel(it) }
         NotifChannel.values().forEach { ch ->
             nm.createNotificationChannel(
                 NotificationChannel(ch.id, ch.channelTitle, ch.importance).apply {

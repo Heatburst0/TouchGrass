@@ -9,11 +9,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.touchgrass.core.goals.GoalEngine
 import com.example.touchgrass.core.remote.AuthRepository
 import com.example.touchgrass.core.remote.DeviceRegistrar
+import com.example.touchgrass.presentation.navigation.RouteRequest
 import com.example.touchgrass.presentation.navigation.TouchGrassAppRoot
 import com.example.touchgrass.ui.theme.TouchGrassTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -46,6 +50,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var focusScheduleRepository: com.example.touchgrass.features.focus.FocusScheduleRepository
 
+    /** A fresh request per intent, so tapping the same notification twice still navigates. */
+    private var routeRequest by mutableStateOf<RouteRequest?>(null)
+
     private val requestNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* result ignored */ }
 
@@ -55,10 +62,11 @@ class MainActivity : ComponentActivity() {
         maybeRequestNotificationPermission()
         // Complete a magic-link sign-in if we were opened via touchgrass://auth-callback.
         if (authRepository.isConfigured) supabase.handleDeeplinks(intent)
-        val startRoute = intent.getStringExtra(EXTRA_START_ROUTE)
+        // Only on a fresh start: a rotation must not pull the user back to the deep link.
+        if (savedInstanceState == null) routeRequest = intent.getStringExtra(EXTRA_START_ROUTE)?.let(::RouteRequest)
         setContent {
             TouchGrassTheme {
-                TouchGrassAppRoot(startRoute = startRoute)
+                TouchGrassAppRoot(routeRequest = routeRequest)
             }
         }
     }
@@ -67,6 +75,8 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (authRepository.isConfigured) supabase.handleDeeplinks(intent)
+        // singleTop: a notification tapped while the app is open arrives here, not in onCreate.
+        intent.getStringExtra(EXTRA_START_ROUTE)?.let { routeRequest = RouteRequest(it) }
     }
 
     override fun onResume() {
@@ -94,5 +104,11 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_START_ROUTE = "start_route"
+
+        /** Opens the app on [route] (e.g. "focus"), whether or not it is already running. */
+        fun routeIntent(context: android.content.Context, route: String): Intent =
+            Intent(context, MainActivity::class.java)
+                .putExtra(EXTRA_START_ROUTE, route)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
 }
