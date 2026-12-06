@@ -344,9 +344,9 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
         let sampled_at = Instant::now();
         let sample = if sample_due(&mut last_sample, sampled_at) {
             let foreground = overlay::foreground_window();
-            tracker.sample_active();
-            // Quota time and auto-focus count the app being open in front of you,
-            // with an idle cutoff — not only seconds with keystrokes.
+            // Quotas count only slices with real keyboard/mouse input; auto-focus
+            // (`active` below) keeps a short grace for reading/thinking.
+            let input = tracker.sample_active();
             let active = tracker.engaged();
             let window = tracker.active_window_info();
             // Our own card or tray menu in front (hovering/clicking it, opening the
@@ -355,7 +355,7 @@ pub fn watch(cfg: &mut Config) -> Result<()> {
                 None
             } else {
                 let project = project::parse_project(&window.app, &window.title);
-                if active {
+                if input {
                     usage::record(&window.app, project.as_deref(), SAMPLE_SECS as i64);
                 }
                 if !window.app.is_empty() && !seen_apps.contains(&window.app) {

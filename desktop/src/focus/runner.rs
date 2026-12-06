@@ -272,9 +272,9 @@ pub(super) fn run_inner(
                 last_checkpoint = Instant::now();
             }
             if !focus {
-                tracker.sample_active();
+                let input = tracker.sample_active();
                 let window = tracker.active_window_info();
-                if tracker.engaged() {
+                if input {
                     let project = project::parse_project(&window.app, &window.title);
                     usage::record(&window.app, project.as_deref(), sample_secs);
                 }
@@ -285,13 +285,11 @@ pub(super) fn run_inner(
                 continue;
             }
             let active = tracker.sample_active();
-            let engaged = tracker.engaged();
             let window = tracker.active_window_info();
             let display_name = window.display_name();
             let (app, pid) = (window.app, window.pid);
-            // Quota time counts the app being open (idle cutoff); session scoring below
-            // still uses real input activity.
-            if engaged {
+            // Quota time counts only slices with real input, like session scoring below.
+            if active {
                 let project = project::parse_project(&app, &window.title);
                 usage::record(&app, project.as_deref(), sample_secs);
             }
