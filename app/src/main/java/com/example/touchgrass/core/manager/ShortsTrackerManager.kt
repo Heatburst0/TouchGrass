@@ -11,9 +11,9 @@ import com.example.touchgrass.di.ApplicationScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,15 +72,8 @@ class ShortsTrackerManager @Inject constructor(
     val reminderThreshold: StateFlow<Int> = settings.shortsReminderThreshold
         .stateIn(scope, SharingStarted.Eagerly, 2)
 
-    private val _banUntil = MutableStateFlow(0L)
-    val banUntil: StateFlow<Long> = _banUntil.asStateFlow()
-    private var kickedOutToday = false
-    private var warnedThresholds = emptySet<Int>()
-    private var awaitingYouTubeExit = false
     @Volatile private var restored = false
     private val restoration = CompletableDeferred<Unit>()
-    private data class GuardSnapshot(val day: String, val kicked: Boolean, val warned: Set<Int>, val until: Long)
-    private val guardWrites = Channel<GuardSnapshot>(Channel.UNLIMITED)
 
     /**
      * Detector test mode. When on, tracked shorts are tallied into [testCount] only —
@@ -102,20 +95,30 @@ class ShortsTrackerManager @Inject constructor(
     private var lastPersistAt = 0L
     private var todayKey: String = LocalDate.now().toString()
 
-    init {
-        scope.launch {
-            for (state in guardWrites) {
-                settings.saveShortsGuard(state.day, state.kicked, state.warned, state.until)
-            }
+    private val guard = ShortsLimitGuard(
+        settings, rewards, notifier, scope, effectiveLimit,
+        watchedCount = { _stats.value.totalCount },
+        testMode = { testMode.value },
+        onBlock = { now ->
+            bankWatch(now)
+            lastBlockAt = now
+            _triggerBlockEvent.tryEmit(Unit)
         }
+    )
+    val banUntil: StateFlow<Long> = guard.banUntil
+    val impulseUsedToday: StateFlow<Boolean> = guard.impulseUsedToday
+    /** True while over-limit Shorts must stay paused; the service holds audio focus. */
+    val playbackHold: StateFlow<Boolean> = guard.playbackHold
+    /** One-off messages for the user (impulse unlock warning, why a Short is paused). */
+    val notices: SharedFlow<ShortsNotice> = guard.notices
+    val youTubeHomeRequests: SharedFlow<Unit> = guard.youTubeHomeRequests
+
+    init {
         // Restore today's stats so a process kill (or reboot) doesn't wipe progress.
         scope.launch(Dispatchers.Main.immediate) {
             val persisted = settings.loadToday()
             todayKey = persisted.dateKey
-            val guard = settings.loadShortsGuard(todayKey)
-            kickedOutToday = guard.kicked
-            warnedThresholds = guard.warned
-            _banUntil.value = guard.banUntil
+            guard.restore(todayKey, settings.loadShortsGuard(todayKey))
             // Wait for DataStore's initial emissions before permitting decisions.
             val storedMode = settings.shortsTestMode.first()
             testMode.first { it == storedMode }
@@ -148,6 +151,7 @@ class ShortsTrackerManager @Inject constructor(
                 .collect {
                     rolloverIfNewDay()
                     maybeWarn()
+                    guard.refresh()
                 }
         }
     }
@@ -160,13 +164,32 @@ class ShortsTrackerManager @Inject constructor(
         scope.launch { settings.setShortsReminderThreshold(value) }
     }
 
-    /** Only a foreground window outside YouTube confirms the kick actually left it. */
-    fun onForegroundPackage(packageName: String) {
-        if (packageName !in ShortsRules.YOUTUBE_PACKAGES) awaitingYouTubeExit = false
+    /** [overlay] = the blocker or system UI over YouTube; they don't end a Shorts visit. */
+    fun onForegroundPackage(packageName: String, overlay: Boolean) {
+        if (restored) guard.onForegroundPackage(packageName, overlay)
     }
 
+    /** Held audio focus was taken for good; true = re-take it (autoplay, not the user). */
+    fun onPlaybackResumed(shortsInFront: Boolean, byUser: Boolean): Boolean =
+        restored && guard.onPlaybackResumed(shortsInFront, byUser)
+
+    fun onUserTouch(now: Long = System.currentTimeMillis()) = guard.onUserTouch(now)
+
+    fun onScreenOff() {
+        if (restored) guard.onScreenOff()
+    }
+
+    /** Whether this YouTube screen is the Shorts player (read-only; nothing is counted). */
+    fun isShortInFront(root: AccessibilityNodeInfo): Boolean =
+        detector.detect(root) is ScreenState.WatchingShort
+
+    /** Blocker's default action: leave Shorts for YouTube's Home tab. */
+    fun requestYouTubeHome() = guard.requestYouTubeHome()
+
+    fun finishYouTubeHome() = guard.finishYouTubeHome()
+
     fun isYouTubeBanned(now: Long = System.currentTimeMillis()): Boolean =
-        restored && !testMode.value && now < _banUntil.value
+        restored && !testMode.value && now < banUntil.value
 
     suspend fun awaitRestoration() = restoration.await()
 
@@ -188,30 +211,38 @@ class ShortsTrackerManager @Inject constructor(
             bankWatch(lastEventAt)
         }
 
+        val isYouTube = packageName in ShortsRules.YOUTUBE_PACKAGES
         when (val state = detector.detect(rootNode)) {
             is ScreenState.WatchingShort -> {
                 val fp = state.uniqueId
                 val channel = channelOf(fp)
-                when {
+                val newShort = when {
                     // Channel unreadable this frame — can't judge identity. Keep timing, don't count.
                     !channel.startsWith("@") -> {
                         if (fp == currentFingerprint && watchStartAt == 0L) watchStartAt = now
+                        false
                     }
                     // Different creator → unambiguously a new short. Count right away.
                     channel != currentChannel -> registerNewShort(fp, channel, now)
                     // Exact same short still on screen — resume timing if we had paused.
                     fp == currentFingerprint -> {
                         if (watchStartAt == 0L) watchStartAt = now
+                        false
                     }
                     // Same channel, counts changed, and the current short has been up a while →
                     // it's the creator's NEXT short.
                     now - currentShortSince >= SETTLE_MS -> registerNewShort(fp, channel, now)
                     // Same channel, changed quickly → just this short's like/comment loading in.
-                    else -> currentFingerprint = fp
+                    else -> {
+                        currentFingerprint = fp
+                        false
+                    }
                 }
 
-                if (!testMode.value && _stats.value.totalCount >= effectiveLimit.value) {
-                    maybeTriggerBlock(now, packageName in ShortsRules.YOUTUBE_PACKAGES)
+                if (isYouTube) {
+                    guard.onYouTubeFrame(watchingShort = true, newShort = newShort, now = now)
+                } else if (!testMode.value && _stats.value.totalCount >= effectiveLimit.value) {
+                    blockOtherApp(now)
                 }
                 maybeWarn()
                 persist()
@@ -220,6 +251,7 @@ class ShortsTrackerManager @Inject constructor(
                 // Pause timing but KEEP the identity, so returning to the same short
                 // (after comments / pause / tab-switch) doesn't recount it.
                 bankWatch(now)
+                if (isYouTube) guard.onYouTubeFrame(watchingShort = false, newShort = false, now = now)
             }
 
             is ScreenState.Unknown -> {
@@ -237,7 +269,8 @@ class ShortsTrackerManager @Inject constructor(
         return if (at >= 0) channelDesc.substring(at).substringBefore(' ') else channelDesc
     }
 
-    private fun registerNewShort(fp: String, channel: String, now: Long) {
+    /** Returns true when a real (non-test) new Short was counted. */
+    private fun registerNewShort(fp: String, channel: String, now: Long): Boolean {
         if (testMode.value) {
             // Test mode: tally separately; leave the real count / time / economy alone.
             currentFingerprint = fp
@@ -245,7 +278,7 @@ class ShortsTrackerManager @Inject constructor(
             currentShortSince = now
             _testCount.update { it + 1 }
             Timber.tag("ShortsTracker").d(">>> TEST SHORT: $fp | Tracked: ${_testCount.value}")
-            return
+            return false
         }
         bankWatch(now)                    // finalize the previous short's time
         currentFingerprint = fp
@@ -255,6 +288,7 @@ class ShortsTrackerManager @Inject constructor(
         _stats.update { it.copy(totalCount = it.totalCount + 1) }
         Timber.tag("ShortsTracker").d(">>> NEW SHORT: $fp | Total: ${_stats.value.totalCount}")
         persist(force = true)
+        return true
     }
 
     /**
@@ -273,36 +307,8 @@ class ShortsTrackerManager @Inject constructor(
         watchStartAt = 0L
     }
 
-    private fun maybeTriggerBlock(now: Long, isYouTube: Boolean) {
-        if (isYouTube) {
-            when (ShortsRules.banDecision(true, kickedOutToday, now, _banUntil.value,
-                testMode.value, awaitingYouTubeExit)) {
-                ShortsRules.BanDecision.NONE -> {
-                    // A failed activity launch/Home must still be retried, without escalation.
-                    if (awaitingYouTubeExit && now - lastBlockAt >= BLOCK_COOLDOWN_MS) {
-                        lastBlockAt = now
-                        _triggerBlockEvent.tryEmit(Unit)
-                    }
-                    return
-                }
-                ShortsRules.BanDecision.START_BAN -> {
-                    _banUntil.value = now + ShortsRules.BAN_DURATION_MS
-                    saveGuard()
-                    notifier.post(NotifChannel.REMINDERS, Notifier.Ids.YOUTUBE_BAN,
-                        "YouTube locked for 30 minutes", "You opened Shorts again after reaching today's limit.")
-                }
-                ShortsRules.BanDecision.KICK -> {
-                    kickedOutToday = true
-                    awaitingYouTubeExit = true
-                    saveGuard()
-                }
-                ShortsRules.BanDecision.BLOCK_BAN -> Unit
-            }
-            bankWatch(now)
-            lastBlockAt = now
-            _triggerBlockEvent.tryEmit(Unit)
-            return
-        }
+    /** Non-YouTube apps keep the plain over-limit blocker (with a cooldown). */
+    private fun blockOtherApp(now: Long) {
         if (now - lastBlockAt >= BLOCK_COOLDOWN_MS) {
             lastBlockAt = now
             _triggerBlockEvent.tryEmit(Unit)
@@ -314,32 +320,24 @@ class ShortsTrackerManager @Inject constructor(
         val count = _stats.value.totalCount
         val limit = effectiveLimit.value
         if (count == 0) return
-        if (!ShortsRules.shouldWarn(limit - count, threshold, threshold in warnedThresholds, testMode.value)) return
-        warnedThresholds = warnedThresholds + threshold
-        saveGuard()
+        if (!ShortsRules.shouldWarn(limit - count, threshold, guard.isWarned(threshold), testMode.value)) return
+        guard.markWarned(threshold)
         notifier.post(NotifChannel.REMINDERS, Notifier.Ids.SHORTS_LEFT,
             "$threshold Shorts left today", "$count/$limit watched")
-    }
-
-    private fun saveGuard() {
-        guardWrites.trySend(GuardSnapshot(todayKey, kickedOutToday, warnedThresholds, _banUntil.value))
     }
 
     private fun rolloverIfNewDay() {
         val today = LocalDate.now().toString()
         if (today != todayKey) {
             todayKey = today
-            kickedOutToday = false
-            warnedThresholds = emptySet()
-            awaitingYouTubeExit = false
             lastBlockAt = 0L
-            saveGuard()
             currentFingerprint = null
             currentChannel = null
             currentShortSince = 0L
             watchStartAt = 0L
             _stats.value = ShortsStats()
             persist(force = true)
+            guard.rollover(today)
             Timber.tag("ShortsTracker").i("New day (%s) — stats reset", today)
         }
     }

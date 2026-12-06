@@ -118,10 +118,22 @@ class RewardsManager @Inject constructor(
         return true
     }
 
+    /**
+     * Pressing play / swiping past the limit: [IMPULSE_UNLOCK_COST] points for the same
+     * [SHORTS_UNLOCK_AMOUNT] extra shorts. Pricier than choosing to unlock on purpose.
+     */
+    suspend fun redeemImpulseUnlock(): Boolean {
+        if (!spend(IMPULSE_UNLOCK_COST, "impulse_unlock_shorts")) return false
+        settings.addExtraShorts(SHORTS_UNLOCK_AMOUNT)
+        Timber.tag("Rewards").i("Impulse unlock: %d pts for +%d shorts", IMPULSE_UNLOCK_COST, SHORTS_UNLOCK_AMOUNT)
+        return true
+    }
+
     companion object {
         const val POINTS_PER_PAGE = 10
         const val SHORTS_UNLOCK_COST = 20   // = 2 verified pages
         const val SHORTS_UNLOCK_AMOUNT = 5
+        const val IMPULSE_UNLOCK_COST = 30  // watching on past the limit without choosing
         const val SKIP_GATE_COST = 50       // = 5 pages' worth to skip a forced read
     }
 }

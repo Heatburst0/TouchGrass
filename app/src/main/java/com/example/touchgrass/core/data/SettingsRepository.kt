@@ -33,7 +33,7 @@ class SettingsRepository @Inject constructor(
     private object Keys {
         val SHORTS_REMINDER = intPreferencesKey("shorts_reminder_threshold")
         val SHORTS_GUARD_DAY = stringPreferencesKey("shorts_guard_day")
-        val SHORTS_KICKED = booleanPreferencesKey("shorts_kicked")
+        val SHORTS_IMPULSE_USED = booleanPreferencesKey("shorts_impulse_used")
         val SHORTS_WARNED = stringPreferencesKey("shorts_warned_thresholds")
         val YOUTUBE_BAN_UNTIL = longPreferencesKey("youtube_ban_until")
         val SHORTS_LIMIT = intPreferencesKey("shorts_limit")
@@ -84,23 +84,24 @@ class SettingsRepository @Inject constructor(
     val youtubeBanUntil: Flow<Long> = context.dataStore.data
         .map { it[Keys.YOUTUBE_BAN_UNTIL] ?: 0L }
 
-    data class ShortsGuardState(val kicked: Boolean, val warned: Set<Int>, val banUntil: Long)
+    /** Per-day Shorts ladder state; [banUntil] is absolute so a ban outlives the day reset. */
+    data class ShortsGuardState(val impulseUsed: Boolean, val warned: Set<Int>, val banUntil: Long)
 
     suspend fun loadShortsGuard(day: String): ShortsGuardState {
         val prefs = context.dataStore.data.first()
         val sameDay = prefs[Keys.SHORTS_GUARD_DAY] == day
         return ShortsGuardState(
-            sameDay && prefs[Keys.SHORTS_KICKED] == true,
+            sameDay && prefs[Keys.SHORTS_IMPULSE_USED] == true,
             if (sameDay) prefs[Keys.SHORTS_WARNED].orEmpty().split(',').mapNotNull { it.toIntOrNull() }.toSet()
             else emptySet(),
             prefs[Keys.YOUTUBE_BAN_UNTIL] ?: 0L
         )
     }
 
-    suspend fun saveShortsGuard(day: String, kicked: Boolean, warned: Set<Int>, banUntil: Long) {
+    suspend fun saveShortsGuard(day: String, impulseUsed: Boolean, warned: Set<Int>, banUntil: Long) {
         context.dataStore.edit {
             it[Keys.SHORTS_GUARD_DAY] = day
-            it[Keys.SHORTS_KICKED] = kicked
+            it[Keys.SHORTS_IMPULSE_USED] = impulseUsed
             it[Keys.SHORTS_WARNED] = warned.sorted().joinToString(",")
             it[Keys.YOUTUBE_BAN_UNTIL] = banUntil
         }

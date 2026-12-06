@@ -143,6 +143,7 @@ class Notifier @Inject constructor(
         const val YOUTUBE_BAN = 1006
         const val LAPTOP_COUNTDOWN = 1007
         const val LAPTOP_COUNTDOWN_RESULT = 1008
+        const val SHORTS_IMPULSE = 1009
         fun commit(goalId: Long): Int = (2000L + goalId).toInt()
     }
 }

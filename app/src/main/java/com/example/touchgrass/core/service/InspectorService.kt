@@ -58,6 +58,7 @@ class InspectorService : AccessibilityService() {
     @Inject
     lateinit var remoteSessionJoiner: RemoteSessionJoiner
 
+    private lateinit var shortsEffects: ShortsGuardEffects
     private var lastAnalysisTime = 0L
     private var lastGoalLockAt = 0L
     private var lastFocusBlockAt = 0L
@@ -67,6 +68,7 @@ class InspectorService : AccessibilityService() {
         private const val ANALYSIS_COOLDOWN_MS = 500L
         private const val GOAL_LOCK_COOLDOWN_MS = 3_000L
         private const val FOCUS_BLOCK_COOLDOWN_MS = 2_000L
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
     }
 
     override fun onServiceConnected() {
@@ -86,6 +88,9 @@ class InspectorService : AccessibilityService() {
                 else triggerHardBlock()
             }
         }
+        if (::shortsEffects.isInitialized) shortsEffects.stop()
+        shortsEffects = ShortsGuardEffects(this, trackerManager, playbackStopper, notifier, serviceScope)
+            .also { it.start() }
         serviceScope.launch(Dispatchers.Main.immediate) {
             trackerManager.awaitRestoration()
             if (rootInActiveWindow?.packageName?.toString() in ShortsRules.YOUTUBE_PACKAGES &&
@@ -103,6 +108,8 @@ class InspectorService : AccessibilityService() {
             // Required flags when starting an Activity from outside an Activity context
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            putExtra(BlockerActivity.EXTRA_FROM_YOUTUBE,
+                rootInActiveWindow?.packageName?.toString() in ShortsRules.YOUTUBE_PACKAGES)
         }
 
         try {
@@ -126,11 +133,16 @@ class InspectorService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (::shortsEffects.isInitialized) shortsEffects.onEvent(event)
 
         val eventPackage = event.packageName?.toString() ?: return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             rootInActiveWindow?.packageName?.toString() == eventPackage) {
-            trackerManager.onForegroundPackage(eventPackage)
+            // Only the blocker counts as ours on top of YouTube; the rest of the app ends a visit.
+            val blocker = eventPackage == packageName &&
+                event.className?.toString() == BlockerActivity::class.java.name
+            trackerManager.onForegroundPackage(eventPackage,
+                overlay = blocker || eventPackage == SYSTEM_UI_PACKAGE)
         }
         // Ban enforcement precedes event filtering, detector throttling and other gates.
         if (eventPackage in ShortsRules.YOUTUBE_PACKAGES && trackerManager.isYouTubeBanned() &&
@@ -241,6 +253,7 @@ class InspectorService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::shortsEffects.isInitialized) shortsEffects.stop()
         serviceScope.cancel()
         // Backstop in case onUnbind didn't fire. If the system rebinds, onServiceConnected
         // cancels this again (self-correcting), so a transient restart won't spam.

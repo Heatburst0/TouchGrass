@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -80,14 +81,12 @@ class BlockerActivity : ComponentActivity() {
 
         setContent {
             TouchGrassTheme {
-                // Hard block: swallow back presses so they can't swipe back to Shorts
-                BackHandler(enabled = true) {}
-
                 val stats by trackerManager.stats.collectAsState()
                 val limit by trackerManager.effectiveLimit.collectAsState()
                 val points by rewards.pointsBalance.collectAsState()
                 val banUntil by trackerManager.banUntil.collectAsState()
                 val testMode by trackerManager.testMode.collectAsState()
+                val impulseUsed by trackerManager.impulseUsedToday.collectAsState()
                 var now by remember { mutableStateOf(System.currentTimeMillis()) }
                 LaunchedEffect(banUntil) {
                     now = System.currentTimeMillis()
@@ -97,12 +96,19 @@ class BlockerActivity : ComponentActivity() {
                     }
                 }
                 val banned = !testMode && now < banUntil
+                // Back never returns to Shorts: YouTube Home if YouTube is underneath, else leave.
+                val fromYouTube = intent.getBooleanExtra(EXTRA_FROM_YOUTUBE, false)
+                BackHandler(enabled = true) {
+                    if (!banned && fromYouTube) goToYouTubeHome() else forceHomeAndExit()
+                }
 
                 BlockerScreen(
                     stats = stats,
                     limit = limit,
                     points = points,
                     banRemaining = if (banned) ShortsRules.banRemaining(now, banUntil) else null,
+                    impulseNext = !impulseUsed && points >= RewardsManager.IMPULSE_UNLOCK_COST,
+                    onYouTubeHome = { goToYouTubeHome() },
                     onRedeem = { redeemAndResume() },
                     onGoRead = { openLibrary() },
                     onExit = { forceHomeAndExit() }
@@ -117,6 +123,20 @@ class BlockerActivity : ComponentActivity() {
             if (trackerManager.isYouTubeBanned()) return@launch
             if (rewards.redeemExtraShorts()) finish()
         }
+    }
+
+    /** Back to YouTube, where the accessibility service taps the Home tab (off Shorts). */
+    private fun goToYouTubeHome() {
+        val launch = ShortsRules.YOUTUBE_PACKAGES.firstNotNullOfOrNull {
+            packageManager.getLaunchIntentForPackage(it)
+        }
+        if (launch == null) {
+            forceHomeAndExit()
+            return
+        }
+        trackerManager.requestYouTubeHome()
+        startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        finish()
     }
 
     private fun openLibrary() {
@@ -137,6 +157,11 @@ class BlockerActivity : ComponentActivity() {
         startActivity(homeIntent)
         finish()
     }
+
+    companion object {
+        /** Set when the blocker was raised over YouTube (YouTube is the task underneath). */
+        const val EXTRA_FROM_YOUTUBE = "from_youtube"
+    }
 }
 
 @Composable
@@ -145,6 +170,8 @@ private fun BlockerScreen(
     limit: Int,
     points: Int,
     banRemaining: String?,
+    impulseNext: Boolean,
+    onYouTubeHome: () -> Unit,
     onRedeem: () -> Unit,
     onGoRead: () -> Unit,
     onExit: () -> Unit
@@ -179,12 +206,12 @@ private fun BlockerScreen(
             Text(text = "STOP", color = DangerRed, fontSize = 24.sp, fontWeight = FontWeight.Black)
         }
 
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(28.dp))
 
         Text(
-            text = "That's enough.",
+            text = if (banRemaining != null) "That's enough." else "Shorts limit reached — choose:",
             color = TextPrimary,
-            fontSize = 36.sp,
+            fontSize = if (banRemaining != null) 36.sp else 30.sp,
             fontWeight = FontWeight.Black,
             textAlign = TextAlign.Center
         )
@@ -194,14 +221,17 @@ private fun BlockerScreen(
         Text(
             text = if (banRemaining != null)
                 "YouTube locked for $banRemaining.\nThis lock cannot be skipped for points."
-            else "You hit your limit of $limit shorts.\nOpening Shorts again locks YouTube for 30 minutes",
+            else "You hit your limit of $limit shorts. Nothing is charged while you choose.\n" +
+                if (impulseNext) "Pressing play or swiping on anyway uses ${RewardsManager.IMPULSE_UNLOCK_COST} pts " +
+                    "for ${RewardsManager.SHORTS_UNLOCK_AMOUNT} more, once. After that, YouTube locks for 30 minutes."
+                else "Pressing play or swiping on anyway locks YouTube for 30 minutes.",
             color = TextSecondary,
             fontSize = 16.sp,
             textAlign = TextAlign.Center,
             lineHeight = 24.sp
         )
 
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(28.dp))
 
         // Damage report
         Row(
@@ -220,10 +250,10 @@ private fun BlockerScreen(
             )
         }
 
-        Spacer(Modifier.height(44.dp))
+        Spacer(Modifier.height(32.dp))
 
         Button(
-            onClick = onExit,
+            onClick = if (banRemaining != null) onExit else onYouTubeHome,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp),
@@ -233,7 +263,11 @@ private fun BlockerScreen(
                 contentColor = Ink
             )
         ) {
-            Text(text = "Go touch grass", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = if (banRemaining != null) "Go touch grass" else "Go to YouTube Home",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
         Spacer(Modifier.height(12.dp))
@@ -245,42 +279,8 @@ private fun BlockerScreen(
                 color = AmberWarn,
                 textAlign = TextAlign.Center
             )
-        } else if (points >= RewardsManager.SHORTS_UNLOCK_COST) {
-            Button(
-                onClick = onRedeem,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AmberWarn.copy(alpha = 0.15f),
-                    contentColor = AmberWarn
-                )
-            ) {
-                Text(
-                    text = "Use ${RewardsManager.SHORTS_UNLOCK_COST} pts for +${RewardsManager.SHORTS_UNLOCK_AMOUNT} shorts (you have $points)",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
         } else {
-            Button(
-                onClick = onGoRead,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White.copy(alpha = 0.07f),
-                    contentColor = TextPrimary
-                )
-            ) {
-                Text(
-                    text = "Read 2 pages, earn +${RewardsManager.SHORTS_UNLOCK_AMOUNT} shorts",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            EarnBackOptions(points, impulseNext, onRedeem = onRedeem, onGoRead = onGoRead, onExit = onExit)
         }
 
         Spacer(Modifier.height(16.dp))
@@ -290,6 +290,66 @@ private fun BlockerScreen(
             color = TextSecondary.copy(alpha = 0.7f),
             fontSize = 13.sp
         )
+    }
+}
+
+@Composable
+private fun EarnBackOptions(
+    points: Int,
+    impulseNext: Boolean,
+    onRedeem: () -> Unit,
+    onGoRead: () -> Unit,
+    onExit: () -> Unit
+) {
+    if (impulseNext) {
+        Text(
+            text = "Choosing now is cheaper (${RewardsManager.SHORTS_UNLOCK_COST} pts) than playing anyway " +
+                "(${RewardsManager.IMPULSE_UNLOCK_COST} pts).",
+            color = AmberWarn,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+    if (points >= RewardsManager.SHORTS_UNLOCK_COST) {
+        Button(
+            onClick = onRedeem,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AmberWarn.copy(alpha = 0.15f),
+                contentColor = AmberWarn
+            )
+        ) {
+            Text(
+                text = "Unlock ${RewardsManager.SHORTS_UNLOCK_AMOUNT} more · ${RewardsManager.SHORTS_UNLOCK_COST} pts (you have $points)",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+    Button(
+        onClick = onGoRead,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.White.copy(alpha = 0.07f),
+            contentColor = TextPrimary
+        )
+    ) {
+        Text(
+            text = "Read 2 pages for +${RewardsManager.SHORTS_UNLOCK_AMOUNT}",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+    TextButton(onClick = onExit) {
+        Text(text = "Leave YouTube", color = TextSecondary, fontSize = 14.sp)
     }
 }
 
